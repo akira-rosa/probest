@@ -130,6 +130,12 @@ an empty session (the files stay). `readline()` and `menu()` can't wait for inpu
 web server's cross-origin isolation), so they stop with a message saying to put the value in the
 script.
 
+`identify()` and `locator()` work, although R can't wait for clicks either: the first call quietly
+ends the command and the app holds the code after it, the Plots tab says to click (labels are drawn
+as R draws them), and **Finish** or Esc runs the command again, with the call returning the points
+chosen this time, then the rest of the code. What the command printed before the call isn't shown a
+second time. Stop drops the clicks and the code that was waiting.
+
 How it works: `build.js` packs the webR files from `vendor/webr/` (see its
 [README](vendor/webr/README.md)) into one gzip'd, base64 block at the end of the page.
 `js/r/session.js` unpacks it when the R page first opens (about 1 s), starts R in a Web Worker and

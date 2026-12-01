@@ -119,6 +119,7 @@ PAGES.r = function RPage(root){
               <button class="btn" id="plClear" type="button">${t("r.clearPlots")}</button>
             </span>
           </div>
+          <div class="pl-pick" id="plPick" role="status" hidden><span id="plPickMsg"></span><button class="btn primary" id="plPickDone" type="button">${t("r.pick.finish")}</button></div>
           <div class="pl-area" id="plArea"><canvas id="plCanvas" hidden></canvas><p class="rw-empty" id="plEmpty">${t("r.noPlots")}</p></div>
         </div>
         <div class="rw-tab" data-panel="help">
@@ -197,7 +198,7 @@ PAGES.r = function RPage(root){
   /* ---------- status ---------- */
   function paintStatus(){
     const st = RSession.state, busy = RSession.busy();
-    const label = st === "ready" ? (busy ? t("r.busy") : t("r.ready")) : st === "starting" ? t("r.starting")
+    const label = st === "ready" ? (RSession.pick ? t("r.pick.status") : busy ? t("r.busy") : t("r.ready")) : st === "starting" ? t("r.starting")
       : st === "failed" ? t("r.failed") : st === "closed" ? t("r.closed") : st === "none" ? t("r.none") : t("r.off");
     statusEl.textContent = label;
     statusEl.dataset.state = st === "ready" && busy ? "busy" : st;
@@ -458,6 +459,34 @@ PAGES.r = function RPage(root){
     box.addEventListener("click", close); addEventListener("keydown", onKey);
     document.body.appendChild(box);
   });
+  // identify() and locator(): click on the last plot; Finish (or Esc) ends, as in R
+  let pickNote = "", pickNoteTimer = 0;
+  function paintPick(){
+    const p = RSession.pick, bar = $("#plPick", root);
+    bar.hidden = !p;
+    $("#plArea", root).classList.toggle("pl-picking", !!p);
+    if (!p) return;
+    const base = t(p.type === "locator" ? "r.pick.locator" : "r.pick.identify");
+    $("#plPickMsg", root).textContent = pickNote || (p.count ? `${base} ${t("r.pick.count", { n: p.count })}` : base);
+  }
+  function notePick(key){
+    pickNote = key ? t(key) : ""; paintPick();
+    clearTimeout(pickNoteTimer);
+    if (key) pickNoteTimer = setTimeout(() => { pickNote = ""; paintPick(); }, 2500);
+  }
+  plCanvas.addEventListener("click", e => {
+    if (!RSession.pick) return;
+    if (RSession.plotIndex !== RSession.plots.length - 1){ RSession.showPlot(RSession.plots.length - 1); notePick("r.pick.last"); return; }
+    const r = plCanvas.getBoundingClientRect();
+    RSession.pickClick((e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height)
+      .then(res => notePick(res === "far" ? "r.pick.far" : res === "again" ? "r.pick.again" : ""));
+  });
+  $("#plPickDone", root).addEventListener("click", () => RSession.finishPick());
+  const onPickKey = e => {
+    if (e.key !== "Escape" || !RSession.pick || document.querySelector(".r-dialog-back, .r-menu, .r-zoom")) return;
+    RSession.finishPick();
+  };
+  document.addEventListener("keydown", onPickKey);
   // new plots are drawn to fit the Plots tab (measured from the side pane, so it works while the tab is hidden)
   const side = $(".rw-side", root);
   const plotRO = new ResizeObserver(() => {
@@ -847,6 +876,10 @@ PAGES.r = function RPage(root){
     else if (type === "help"){ if (ui.help) ui.helpBack.push(ui.help); if (ui.helpBack.length > 30) ui.helpBack.shift(); ui.help = data; paintHelp(); showTab("help"); }
     else if (type === "view"){ ui.view = { ...data, from: 1, sort: 0, desc: false, page: null }; paintView(); showTab("data"); loadView(); }
     else if (type === "pkgs") paintPkgs();
+    else if (type === "pick"){
+      if (data && !data.count){ showTab("plots"); RSession.showPlot(RSession.plots.length - 1); }
+      pickNote = ""; paintPick(); paintStatus();
+    }
   });
 
   // options(width) follows the console's width
@@ -864,9 +897,9 @@ PAGES.r = function RPage(root){
   }
   PAGES.r.runInbox = runInbox;
 
-  paintTabs(); paintConsole(); paintStatus(); paintEnv(); paintHelp(); paintView(); paintFiles(); paintPkgs(); showTab(ui.tab);
+  paintTabs(); paintConsole(); paintStatus(); paintPick(); paintEnv(); paintHelp(); paintView(); paintFiles(); paintPkgs(); showTab(ui.tab);
   RSession.start().then(ok => { if (ok) runInbox(); });
   if (!rInbox) conIn.focus({ preventScroll: true });
 
-  return () => { off(); plotRO.disconnect(); conRO.disconnect(); Completion.close(); document.removeEventListener("keydown", onSaveKey); };
+  return () => { off(); plotRO.disconnect(); conRO.disconnect(); Completion.close(); document.removeEventListener("keydown", onSaveKey); document.removeEventListener("keydown", onPickKey); clearTimeout(pickNoteTimer); };
 };

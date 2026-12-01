@@ -25,6 +25,7 @@
      "plot"    — the plots changed (RSession.plots: [{ image: <canvas> }], RSession.plotIndex)
      "help"    — { title, html } or { title, text }
      "view"    — { title, total, columns, rows } from View(x)
+     "pick"    — identify() or locator() is waiting for clicks on the last plot (RSession.pick), or null when done
      "env"     — RSession.env changed
      "files"   — the Files tab changed (RSession.files, RSession.dir, RSession.cwd)
 
@@ -43,7 +44,10 @@ const RSession = (() => {
     error: "",
     prompt: "> ",
     waiting: false,            // R is at a prompt, waiting for a line
-    queue: [],                 // lines waiting to be sent to R
+    queue: [],                 // lines waiting to be sent to R (or { line, orig, silent, reset } when the app resends a command)
+    current: [],               // the lines of the command R is running (since the last "> " prompt)
+    mute: false,               // that command is being run again: don't show its printed output a second time
+    pick: null,                // identify()/locator() waiting for clicks on the plot: { type, lines, on, count }
     transcript: [],            // console output kept between page visits
     history: [],               // lines typed in the console
     plots: [],                 // [{ image: <canvas> }], one per plot page
@@ -433,6 +437,100 @@ local({
   assign("menu", function(choices, graphics = FALSE, title = NULL) stop("menu() can't wait for a choice in this app: ",
     "put the choice in the script instead, e.g. option <- 2", call. = FALSE), envir = tools_env)
 
+  # identify() and locator() can't stop R and wait for clicks either. Instead the first call notes what
+  # it needs and quietly ends the command; the app lets you click on the plot (each click is sent to
+  # .pick_click, which labels the point as R would), and then runs the command again: this time the call
+  # returns the points chosen. A command with several such calls goes round once per call.
+  pick <- new.env()
+  pick$job <- NULL; pick$done <- list(); pick$answers <- list(); pick$page <- 0L
+  setHook("before.plot.new", function() pick$page <- pick$page + 1L)
+  setHook("before.grid.newpage", function() pick$page <- pick$page + 1L)
+  pick_answer <- function() {
+    if (!length(pick$answers)) return(NULL)
+    a <- pick$answers[[1L]]; pick$answers <- pick$answers[-1L]
+    # the app hides what the command printed again up to here (it is already in the console)
+    if (!length(pick$answers)) cat("%%probest:resume%%\n")
+    # the command drew the plot again: put the labels back on it
+    if (a$page != pick$page) for (d in a$draws) do.call(d[[1L]], d[-1L])
+    a
+  }
+  pick_start <- function(job) {
+    if (dev.cur() == 1L) stop("plot.new has not been called yet", call. = FALSE)
+    job$page <- pick$page; job$draws <- list()
+    pick$job <- job
+    cat("%%probest:pick%%", job$type, "\n", sep = "")
+    invokeRestart("abort")
+  }
+  assign("identify", function(x, y = NULL, labels = seq_along(x), pos = FALSE, n = length(x), plot = TRUE,
+                              atpen = FALSE, offset = 0.5, tolerance = 0.25, order = FALSE, ...) {
+    a <- pick_answer(); if (!is.null(a)) return(a$value)
+    xy <- xy.coords(x, y, setLab = FALSE)
+    if (n <= 0 || !length(xy$x)) return(integer())
+    pick_start(list(type = "identify", x = xy$x, y = xy$y, labels = rep_len(as.character(labels), length(xy$x)),
+                    pos = pos, n = min(n, length(xy$x)), plot = plot, atpen = atpen, offset = offset,
+                    tolerance = tolerance, order = order, dots = list(...), chosen = integer(), where = integer()))
+  }, envir = tools_env)
+  assign("locator", function(n = 512, type = "n", ...) {
+    a <- pick_answer(); if (!is.null(a)) return(a$value)
+    if (n <= 0) return(NULL)
+    pick_start(list(type = "locator", n = n, ltype = type, dots = list(...), px = numeric(), py = numeric()))
+  }, envir = tools_env)
+  # a click at (fx, fy), as fractions of the plot image from its top left corner
+  assign(".pick_click", function(fx, fy) {
+    j <- pick$job
+    if (is.null(j)) return("none")
+    add <- function(f, ...) {
+      args <- c(list(...), j$dots)
+      do.call(f, args)
+      j$draws[[length(j$draws) + 1L]] <<- c(list(f), args)
+    }
+    ux <- grconvertX(fx, "ndc", "user"); uy <- grconvertY(1 - fy, "ndc", "user")
+    if (j$type == "locator") {
+      if (j$ltype %in% c("l", "o") && length(j$px)) add(graphics::lines, c(j$px[length(j$px)], ux), c(j$py[length(j$py)], uy))
+      if (j$ltype %in% c("p", "o")) add(graphics::points, ux, uy)
+      j$px <- c(j$px, ux); j$py <- c(j$py, uy)
+      pick$job <- j
+      return(if (length(j$px) >= j$n) "done" else "ok")
+    }
+    cx <- grconvertX(fx, "ndc", "inches"); cy <- grconvertY(1 - fy, "ndc", "inches")
+    px <- grconvertX(j$x, "user", "inches"); py <- grconvertY(j$y, "user", "inches")
+    d <- sqrt((px - cx)^2 + (py - cy)^2); d[!is.finite(d)] <- Inf
+    k <- which.min(d)
+    if (!length(k) || d[k] > j$tolerance) return("far")
+    if (k %in% j$chosen) return("again")
+    dx <- cx - px[k]; dy <- cy - py[k]
+    p <- if (abs(dx) >= abs(dy)) (if (dx >= 0) 4L else 2L) else (if (dy >= 0) 3L else 1L)
+    if (j$plot) {
+      if (j$atpen) add(graphics::text, ux, uy, j$labels[k])
+      else add(graphics::text, j$x[k], j$y[k], j$labels[k], pos = p, offset = j$offset)
+    }
+    j$chosen <- c(j$chosen, k); j$where <- c(j$where, p)
+    pick$job <- j
+    if (length(j$chosen) >= j$n) "done" else "ok"
+  }, envir = tools_env)
+  # no more clicks: keep what the call will return when the command runs again
+  assign(".pick_finish", function() {
+    j <- pick$job
+    if (is.null(j)) return(invisible())
+    value <- if (j$type == "locator") {
+      if (length(j$px)) list(x = j$px, y = j$py) else NULL
+    } else {
+      ind <- sort(j$chosen)
+      if (j$pos || j$order) {
+        v <- list(ind = ind)
+        if (j$pos) v$pos <- j$where[match(ind, j$chosen)]
+        if (j$order) v$order <- match(ind, j$chosen)
+        v
+      } else ind
+    }
+    pick$done[[length(pick$done) + 1L]] <- list(value = value, page = j$page, draws = j$draws)
+    pick$job <- NULL
+    invisible()
+  }, envir = tools_env)
+  # before running the command again: its identify() and locator() calls return these, in order
+  assign(".pick_arm", function() { pick$answers <- pick$done; invisible() }, envir = tools_env)
+  assign(".pick_reset", function() { pick$job <- NULL; pick$done <- list(); pick$answers <- list(); invisible() }, envir = tools_env)
+
   # q() would end R for good in this page: point to Restart R instead
   quit_here <- function(...) cat("To start a new, empty session use the Restart R button; q() isn't available here.\n")
   assign("q", quit_here, envir = tools_env); assign("quit", quit_here, envir = tools_env)
@@ -454,17 +552,30 @@ invisible(NULL)
       try { m = await w.read(); } catch (e){ break; }
       if (w !== webR) break;                                  // restarted: this loop belongs to the old session
       switch (m.type){
-        case "stdout": out("stdout", String(m.data)); break;
+        case "stdout": {
+          const text = String(m.data), mark = text.match(/^%%probest:(pick|resume)%%(\w*)\s*$/);
+          if (mark && mark[1] === "resume"){ S.mute = false; break; }
+          if (!mark){ if (!S.mute) out("stdout", text); break; }
+          // identify() or locator() ended the command to wait for clicks: hold the lines after it
+          S.pick = { type: mark[2], lines: S.current.slice(), on: false, count: 0 };
+          S.queue = S.queue.filter(q => !q.reset);
+          break;
+        }
         case "stderr": out("stderr", String(m.data)); break;
         case "prompt":
           S.prompt = String(m.data); S.waiting = true;
+          if (S.pick){
+            if (!S.pick.on){ S.pick.on = true; emit("pick", S.pick); }
+            emit("prompt");
+            break;
+          }
           emit("prompt");
           if (S.queue.length) pump(); else if (S.prompt === "> ") afterRun();
           break;
         case "canvas": canvasMessage(m.data); break;
         case "pager": pagerMessage(m.data); break;
         case "closed":
-          webR = null; S.waiting = false; S.queue.length = 0;
+          webR = null; S.waiting = false; S.queue.length = 0; endPick();
           out("info", "R session ended.");
           setState("closed");
           return;
@@ -472,10 +583,13 @@ invisible(NULL)
     }
   }
   function pump(){
-    if (!S.waiting || !S.queue.length || !webR) return;
-    const line = S.queue.shift();
+    if (!S.waiting || !S.queue.length || !webR || S.pick) return;
+    const item = S.queue.shift(), line = typeof item === "string" ? item : item.line;
+    if (typeof item === "string" || item.reset) S.mute = false;
+    if (S.prompt === "> ") S.current = [];
+    if (typeof item === "string") S.current.push(item); else if (item.orig != null) S.current.push(item.orig);
     S.waiting = false;
-    out("echo", line, S.prompt);
+    if (typeof item === "string") out("echo", line, S.prompt);
     emit("prompt");
     webR.writeConsole(line);
   }
@@ -492,7 +606,45 @@ invisible(NULL)
     if (S.state !== "ready") start(); else pump();
     emit("prompt");
   }
-  const busy = () => S.state === "starting" || (S.state === "ready" && (!S.waiting || S.queue.length > 0));
+  const busy = () => S.state === "starting" || (S.state === "ready" && (!S.waiting || S.queue.length > 0 || !!S.pick));
+
+  /* ---------- identify() and locator(): clicks on the plot ---------- */
+  const TOOL = name => `get(".${name}", envir = as.environment("probest:tools"))`;
+  const NO_PLOT_CAPTURE = { captureGraphics: false };       // draw on R's own device, the plot on screen
+  let clicks = Promise.resolve();
+  /* A click at (fx, fy), as fractions of the plot image from its top left corner.
+     Resolves to "ok", "far" (no point near), "again" (already labelled), "done" or "none". */
+  function pickClick(fx, fy){
+    const run = async () => {
+      if (!S.pick || !S.pick.on || !webR) return "none";
+      let res = "none";
+      try { res = await webR.evalRString(`${TOOL("pick_click")}(${+fx}, ${+fy})`, NO_PLOT_CAPTURE); } catch (e){ console.warn(e); }
+      if (res === "ok" || res === "done"){ S.pick.count++; emit("pick", S.pick); }
+      if (res === "done") await finishPick();
+      return res;
+    };
+    return (clicks = clicks.then(run, run));
+  }
+  /* No more clicks (Finish, Esc, or the n points were chosen): run the command again with the answer. */
+  async function finishPick(){
+    const p = S.pick;
+    if (!p || !p.on || !webR) return;
+    p.on = false;
+    try { await webR.evalRVoid(`${TOOL("pick_finish")}()`, NO_PLOT_CAPTURE); } catch (e){ console.warn(e); }
+    endPick();
+    if (p.lines.length){
+      const again = p.lines.map((l, i) => ({ line: (i ? "" : `${TOOL("pick_arm")}(); `) + l, orig: l, silent: true }));
+      again.push({ line: `${TOOL("pick_reset")}()`, silent: true, reset: true });
+      S.queue.unshift(...again);
+      S.mute = true;
+    }
+    pump(); emit("prompt");
+  }
+  function endPick(){
+    S.mute = false;
+    if (!S.pick) return;
+    S.pick = null; emit("pick", null);
+  }
 
   /* ---------- while R is idle ---------- */
   let refreshing = false, refreshAgain = false;
@@ -633,9 +785,17 @@ invisible(NULL)
   }
   async function stop(){
     if (!webR || !busy() || S.state !== "ready") return;
+    if (S.pick && S.pick.on){
+      // R is only waiting for clicks: forget them and the rest of the code, R keeps running
+      endPick(); S.queue.length = 0;
+      webR.evalRVoid(`${TOOL("pick_reset")}()`).catch(() => {});
+      out("info", "Stopped.");
+      emit("prompt"); afterRun();
+      return;
+    }
     const old = webR; webR = null;
     try { old.close(); } catch (e){}
-    S.waiting = false; S.queue.length = 0;
+    S.waiting = false; S.queue.length = 0; endPick();
     out("info", "Stopped.");
     setState("off");
     if (!(await start())) return;
@@ -725,7 +885,7 @@ invisible(NULL)
     await Promise.race([sync(), new Promise(r => setTimeout(r, 1500))]);
     const old = webR; webR = null;
     if (old){ try { old.close(); } catch (e){} }
-    S.waiting = false; S.queue.length = 0; S.env = []; S.files = [];
+    S.waiting = false; S.queue.length = 0; S.env = []; S.files = []; endPick();
     clearPlots(); emit("env"); emit("files");
     out("info", "Restarting R…");
     setState("off");
@@ -740,10 +900,10 @@ invisible(NULL)
     get env(){ return S.env; }, get files(){ return S.files; }, get cwd(){ return S.cwd; },
     get dir(){ return S.dir || S.home; }, get home(){ return S.home; }, get persistent(){ return S.persistent; },
     get versions(){ return S.versions; },
-    get pkgs(){ return S.pkgs; },
+    get pkgs(){ return S.pkgs; }, get pick(){ return S.pick; },
     strings,
     available, start, run, busy, restart, stop, complete, setPlotSize, setWidth, viewPage, refreshPkgs, installFile,
-    showPlot, clearPlots, help, view,
+    showPlot, clearPlots, help, view, pickClick, finishPick,
     join, baseName, dirName, setDir, refreshFiles, exists, isDir, mkdir, rename, copy, move, remove, writeFile, readFile, tree,
     clearTranscript(){ S.transcript.length = 0; },
     on(f){ subs.add(f); return () => subs.delete(f); },
