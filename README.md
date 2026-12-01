@@ -97,24 +97,38 @@ the two one-sample tests share `core/testpage.js`, and the paired-data pages sha
   from the computer (Open…) or saved on it (Download). The open tabs are kept in the browser.
 - **Console** (bottom left): R's own console loop, so `+` continuation, errors and warnings behave
   as in R. ↑ and ↓ go through the history, Tab completes, Ctrl+L clears.
-- **Environment, Plots, Help, Data, Files** (right): the objects in the workspace; every plot (step
-  through them, zoom, save as PNG); help pages (`?mean`, with working links); `View(data)`; and the
-  session's files.
+- **Environment, Plots, Help, Data, Files, Packages** (right): the objects in the workspace; every
+  plot (step through them, zoom, save as PNG); help pages (`?mean`, with working links); `View(data)`
+  for tables of any size (500 rows at a time, sorted by a column when its name is clicked); the
+  session's files; and the packages.
 - **Files** works like RStudio's Files pane: browse folders (Home › folder…), sort by name, size or
   date, New folder, New file (R script or text), Upload (or drop files on the tab), Delete, Rename,
   and under More: Copy, Move, Download (a folder or several files as a .zip), Set as working
   directory, Go to working directory. Clicking a script or text file opens it in a tab, an image shows
-  it, and **Import** next to a CSV reads it with `read.csv()` and opens it in Data. Open tabs follow
+  it, and **Import** next to a CSV or Excel file reads it (`read.csv()` or `read_excel()`, asking which
+  sheet when there are several) and opens it in Data. Open tabs follow
   their files when they are renamed or moved.
 - The **home folder** (`~`, `/home/web_user`) is kept in the browser's storage (IndexedDB, through
   webR's IDBFS): files survive Restart R and reloading the app, until the browser's site data is
   cleared. If the browser refuses storage (some private windows), the Files tab says so and files last
   only for the session.
 
-The session lives as long as the app is open: leaving the page keeps everything. **Restart R** starts
-a new session, and is also the way to stop code that runs too long (webR can't interrupt R when the
-page is opened from a file). `readline()` and `menu()` can't wait for input; packages from CRAN can't
-be installed (that needs the internet), but every base package is there.
+- **Packages**: base R's packages, plus two written for the app in base R (`src/R/`):
+  **readxl** (`read_excel()`, `excel_sheets()` for .xlsx files, with readxl's arguments; it returns a
+  data frame) and **car** (`vif()`, including generalized VIFs for factors, and `leveneTest()`).
+  **Install…** (or `install.packages()`) downloads webR builds of CRAN packages from
+  repo.r-wasm.org, which needs the internet once: they are kept in the browser (`~/.probest/library`)
+  and work offline afterwards, and a real readxl or car installed this way replaces the app's version.
+  **From file…** installs a downloaded webR package (.tgz) without internet. Ticking a package loads
+  it with `library()`.
+
+The session lives as long as the app is open: leaving the page keeps everything. **Stop** (shown while
+code runs) ends code that runs too long: webR can't interrupt R when the page is opened from a file,
+so the workspace is saved after every command (`~/.probest/session.RData`, up to 200 MB) and Stop
+starts R again and loads it, with the working directory and the loaded packages. **Restart R** starts
+an empty session (the files stay). `readline()` and `menu()` can't wait for input (that also needs a
+web server's cross-origin isolation), so they stop with a message saying to put the value in the
+script.
 
 How it works: `build.js` packs the webR files from `vendor/webr/` (see its
 [README](vendor/webr/README.md)) into one gzip'd, base64 block at the end of the page.
@@ -227,6 +241,8 @@ src/
     r/session.js          the R session: unpacks webR, starts R, console loop, plots, help, files
     r/editor.js           R syntax colours, the script editor, Tab completion
     r/dialogs.js          dialogs, pop-up menus and a .zip maker (script tabs, Files tab)
+  R/readxl/, R/car/       R packages written for the app (base R); build.js packs them with R and
+                          js/r/session.js installs them when R starts
     locales/en.js         English strings
     locales/pt.js         Portuguese strings
     nav.js                sidebar folder tree (NAV), page registry (PAGES), tree helpers

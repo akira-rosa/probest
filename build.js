@@ -147,16 +147,23 @@ function classicWebR(src){
   return `var WebRLib=(function(){"use strict";${urlFix}${src.slice(0, m.index)};return{${names.join(",")}};})();\n`;
 }
 
+/* R packages written for the app (src/R/<package>/: DESCRIPTION, NAMESPACE, R/*.R) go into the
+   same block as "probest/R/<package>/..."; js/r/session.js installs them when R starts. */
+const RPKGS = path.join(SRC, "R");
+
 function rPack(){
   if (!fs.existsSync(WEBR)) throw new Error("vendor/webr/ is missing (or build with --no-r)");
-  const files = listFiles(WEBR).filter(f => !WEBR_NOTES.has(f));
-  const key = files.map(f => { const st = fs.statSync(path.join(WEBR, f)); return `${f}:${st.size}:${st.mtimeMs}`; }).join("|");
+  const sources = [
+    ...listFiles(WEBR).filter(f => !WEBR_NOTES.has(f)).map(f => [f, path.join(WEBR, f)]),
+    ...(fs.existsSync(RPKGS) ? listFiles(RPKGS).map(f => ["probest/R/" + f, path.join(RPKGS, f)]) : []),
+  ];
+  const key = sources.map(([f, full]) => { const st = fs.statSync(full); return `${f}:${st.size}:${st.mtimeMs}`; }).join("|");
   if (rPackCache && rPackCache.key === key) return rPackCache;
   const zlib = require("zlib");
   const index = [], bufs = [];
   let offset = 0;
-  for (const f of files){
-    let b = fs.readFileSync(path.join(WEBR, f));
+  for (const [f, full] of sources){
+    let b = fs.readFileSync(full);
     if (f === "webr.js") b = Buffer.from(classicWebR(b.toString("utf8")));
     index.push([f, offset, b.length]); bufs.push(b); offset += b.length;
   }

@@ -145,6 +145,17 @@ span.fl-crumb{font-weight:600}
 .fl-foot:empty{display:none}
 .fl-drop{outline:2px dashed var(--accent);outline-offset:-6px;background:var(--accent-soft)}
 
+/* Packages tab */
+.pk-bar .r-field{flex:1;min-width:120px;height:27px}
+.pk-table .pk-group th{position:static;background:var(--bg);font-size:11.5px;text-transform:uppercase;letter-spacing:.04em;color:var(--faint);padding:8px 10px 5px}
+.pk-name{min-width:0}
+.pk-name .fl-name{font-weight:600}
+.pk-title{display:block;font-size:12px;color:var(--muted);margin-top:1px;line-height:1.35}
+.pk-del{width:1%}
+.pk-del .icon-btn{width:24px;height:24px;font-size:15px;color:var(--faint)}
+.pk-del .icon-btn:hover{color:var(--danger)}
+.r-head-actions #rStop[hidden]{display:none}
+
 /* dialogs and menus (js/r/dialogs.js) */
 .btn.danger{color:var(--danger)}
 .btn.primary.danger{background:var(--danger);border-color:var(--danger);color:#fff}
@@ -209,8 +220,11 @@ span.fl-crumb{font-weight:600}
 .help-text{margin:0;padding:12px 16px;font:12.5px/1.5 var(--mono);white-space:pre-wrap}
 
 /* data viewer */
-.data-head{padding:8px 12px;font-size:13px;color:var(--muted);border-bottom:1px solid var(--grid)}
-.data-head:empty{display:none}
+.data-bar[hidden]{display:none}
+.data-bar{flex-wrap:wrap}
+.data-title{font-size:13px;color:var(--muted);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dv-rows{font-size:12.5px;color:var(--muted);white-space:nowrap;padding:0 4px;font-variant-numeric:tabular-nums}
+.data-table thead .fl-sort{font-weight:500}
 .data-body{flex:1;min-height:0;overflow:auto}
 .data-table{font-family:var(--mono);font-size:12.5px;width:auto;min-width:100%}
 .data-table td, .data-table th{padding:3px 10px}

@@ -65,6 +65,7 @@ PAGES.r = function RPage(root){
       <h1>${t("nav.r")}</h1>
       <span class="r-status" id="rStatus" role="status"></span>
       <span class="r-head-actions">
+        <button class="btn danger" id="rStop" type="button" title="${t("r.stopTitle")}" hidden>■ ${t("r.stop")}</button>
         <button class="btn" id="rRestart" type="button" title="${t("r.restartTitle")}">${t("r.restart")}</button>
       </span>
     </header>
@@ -104,7 +105,7 @@ PAGES.r = function RPage(root){
 
       <div class="rw-pane rw-side">
         <div class="rw-bar rw-tabs" role="tablist">
-          ${["env", "plots", "help", "data", "files"].map(k => `<button role="tab" type="button" data-tab="${k}" aria-selected="false">${t("r.tab." + k)}</button>`).join("")}
+          ${["env", "plots", "help", "data", "files", "packages"].map(k => `<button role="tab" type="button" data-tab="${k}" aria-selected="false">${t("r.tab." + k)}</button>`).join("")}
         </div>
         <div class="rw-tab" data-panel="env" id="envPanel"></div>
         <div class="rw-tab" data-panel="plots">
@@ -127,7 +128,19 @@ PAGES.r = function RPage(root){
           </form>
           <div class="help-body" id="helpBody"></div>
         </div>
-        <div class="rw-tab" data-panel="data"><div class="data-head" id="dataHead"></div><div class="data-body" id="dataBody"></div></div>
+        <div class="rw-tab" data-panel="data">
+          <div class="rw-subbar data-bar" id="dataBar" hidden>
+            <span class="data-title" id="dataHead"></span>
+            <span class="rw-actions">
+              <button class="icon-btn" id="dvFirst" type="button" aria-label="${t("r.dv.first")}" title="${t("r.dv.first")}">«</button>
+              <button class="icon-btn" id="dvPrev" type="button" aria-label="${t("r.dv.prev")}" title="${t("r.dv.prev")}">‹</button>
+              <span class="dv-rows" id="dvRows"></span>
+              <button class="icon-btn" id="dvNext" type="button" aria-label="${t("r.dv.next")}" title="${t("r.dv.next")}">›</button>
+              <button class="icon-btn" id="dvLast" type="button" aria-label="${t("r.dv.last")}" title="${t("r.dv.last")}">»</button>
+            </span>
+          </div>
+          <div class="data-body" id="dataBody"></div>
+        </div>
         <div class="rw-tab" data-panel="files">
           <div class="rw-subbar fl-bar">
             <button class="btn" id="flNewDir" type="button">${t("r.fl.newFolder")}</button>
@@ -144,6 +157,16 @@ PAGES.r = function RPage(root){
           </div>
           <div class="files-body" id="filesBody"></div>
           <p class="fl-foot" id="flFoot"></p>
+        </div>
+        <div class="rw-tab" data-panel="packages">
+          <div class="rw-subbar pk-bar">
+            <button class="btn" id="pkInstall" type="button">${t("r.pk.install")}</button>
+            <button class="btn" id="pkFile" type="button" title="${t("r.pk.fromFileTitle")}">${t("r.pk.fromFile")}</button>
+            <input class="r-field" id="pkQ" type="search" placeholder="${t("r.pk.search")}" aria-label="${t("r.pk.search")}" autocomplete="off" spellcheck="false">
+            <input type="file" id="pkIn" accept=".tgz,.tar.gz,application/gzip" hidden>
+          </div>
+          <div class="files-body" id="pkBody"></div>
+          <p class="fl-foot">${t("r.pk.foot")}</p>
         </div>
       </div>
     </section>
@@ -183,6 +206,7 @@ PAGES.r = function RPage(root){
       $("#rAbout", root).textContent = t("r.about", RSession.versions);
     }
     $("#rRestart", root).hidden = st === "none";
+    $("#rStop", root).hidden = !(st === "ready" && busy);
     const missing = $("#rMissing", root);
     missing.hidden = st !== "none" && st !== "failed";
     if (st === "none") missing.innerHTML = t("r.noneLong");
@@ -391,6 +415,7 @@ PAGES.r = function RPage(root){
     $$(".rw-tab", root).forEach(p => { p.hidden = p.dataset.panel !== k; });
     if (k === "plots") paintPlot();
     if (k === "files" && RSession.state === "ready") RSession.refreshFiles();
+    if (k === "packages" && RSession.state === "ready") RSession.refreshPkgs();
   }
   $(".rw-tabs", root).addEventListener("click", e => { const b = e.target.closest("[data-tab]"); if (b) showTab(b.dataset.tab); });
 
@@ -471,15 +496,97 @@ PAGES.r = function RPage(root){
     ui.help = ui.helpBack.pop(); paintHelp();
   });
 
-  /* ---------- Data (View) ---------- */
-  function paintView(){
-    const v = ui.view, head = $("#dataHead", root), body = $("#dataBody", root);
-    if (!v){ head.textContent = ""; body.innerHTML = `<p class="rw-empty">${t("r.dataEmpty")}</p>`; return; }
-    head.textContent = t(v.total > v.rows.length ? "r.dataShown" : "r.dataAll", { name: v.title, n: v.total, k: v.rows.length });
-    const cols = v.columns.slice(1);
-    body.innerHTML = `<table class="r-table data-table"><thead><tr><th></th>${cols.map(c => `<th>${esc(c)}</th>`).join("")}</tr></thead><tbody>${
-      v.rows.map(r => `<tr><th>${esc(r[0])}</th>${r.slice(1).map(c => `<td>${c === "NA" ? '<span class="na">NA</span>' : esc(c)}</td>`).join("")}</tr>`).join("")}</tbody></table>`;
+  /* ---------- Data (View): pages of 500 rows, sorted by a column if its name is clicked ---------- */
+  const PAGE = 500;
+  const fmtInt = n => n.toLocaleString(t("htmlLang"));
+  let viewToken = 0;
+  async function loadView(){
+    const v = ui.view; if (!v) return;
+    const token = ++viewToken;
+    const page = await RSession.viewPage(v.id, v.from, PAGE, v.sort, v.desc);
+    if (token !== viewToken) return;
+    v.page = page || false; paintView();
   }
+  function paintView(){
+    const v = ui.view, bar = $("#dataBar", root), body = $("#dataBody", root);
+    bar.hidden = !v;
+    if (!v){ body.innerHTML = `<p class="rw-empty">${t("r.dataEmpty")}</p>`; return; }
+    $("#dataHead", root).textContent = t("r.dv.title", { name: v.title, n: fmtInt(v.total), k: fmtInt(v.ncol) });
+    const last = Math.max(1, v.total - PAGE + 1), to = Math.min(v.total, v.from + PAGE - 1);
+    $("#dvRows", root).textContent = v.total ? t("r.dv.rows", { a: fmtInt(v.from), b: fmtInt(to), n: fmtInt(v.total) }) : "";
+    $("#dvFirst", root).disabled = $("#dvPrev", root).disabled = v.from <= 1;
+    $("#dvNext", root).disabled = $("#dvLast", root).disabled = to >= v.total;
+    if (v.page === false){ body.innerHTML = `<p class="rw-empty">${t("r.dv.gone")}</p>`; return; }
+    if (!v.page){ body.innerHTML = `<p class="rw-empty">${t("r.dv.loading")}</p>`; return; }
+    const cols = v.page.columns.slice(1);
+    const head = cols.map((c, i) => {
+      const k = i + 1, on = v.sort === k;
+      return `<th aria-sort="${on ? (v.desc ? "descending" : "ascending") : "none"}"><button type="button" class="fl-sort" data-vsort="${k}" title="${t("r.dv.sort")}">${esc(c)}${on ? (v.desc ? " ▼" : " ▲") : ""}</button></th>`;
+    }).join("");
+    body.innerHTML = `<table class="r-table data-table"><thead><tr><th></th>${head}</tr></thead><tbody>${
+      v.page.rows.map(r => `<tr><th>${esc(r[0])}</th>${r.slice(1).map(c => `<td>${c === "NA" ? '<span class="na">NA</span>' : esc(c)}</td>`).join("")}</tr>`).join("")}</tbody></table>`;
+  }
+  const goRows = from => { const v = ui.view; if (!v) return; v.from = clamp(from, 1, Math.max(1, v.total - PAGE + 1)); $("#dataBody", root).scrollTop = 0; loadView(); };
+  $("#dvFirst", root).addEventListener("click", () => goRows(1));
+  $("#dvPrev", root).addEventListener("click", () => goRows(ui.view.from - PAGE));
+  $("#dvNext", root).addEventListener("click", () => goRows(ui.view.from + PAGE));
+  $("#dvLast", root).addEventListener("click", () => goRows(ui.view.total - PAGE + 1));
+  $("#dataBody", root).addEventListener("click", e => {
+    const b = e.target.closest("[data-vsort]"); if (!b || !ui.view) return;
+    const k = +b.dataset.vsort, v = ui.view;
+    // ascending, then descending, then the original order
+    if (v.sort !== k){ v.sort = k; v.desc = false; } else if (!v.desc) v.desc = true; else { v.sort = 0; v.desc = false; }
+    goRows(1);
+  });
+
+  /* ---------- Packages ---------- */
+  function paintPkgs(){
+    const q = ($("#pkQ", root).value || "").trim().toLowerCase(), list = RSession.pkgs.filter(p => !q || (p.name + " " + p.title).toLowerCase().includes(q));
+    const group = (where, label) => {
+      const rows = list.filter(p => p.where === where);
+      if (!rows.length) return "";
+      return `<tbody><tr class="pk-group"><th colspan="4">${label}</th></tr>${rows.map(p => `
+        <tr><td class="fl-check"><input type="checkbox" data-load="${esc(p.name)}" aria-label="${t("r.pk.load", { name: esc(p.name) })}"${p.loaded ? " checked" : ""}${p.name === "base" ? " disabled" : ""}></td>
+        <td class="pk-name"><button class="link-btn fl-name" type="button" data-pkhelp="${esc(p.name)}" title="${t("r.pk.helpTitle")}">${esc(p.name)}</button><span class="pk-title">${esc(p.title)}</span></td>
+        <td class="f-size">${esc(p.version)}</td>
+        <td class="pk-del">${where === "user" ? `<button class="icon-btn" type="button" data-pkdel="${esc(p.name)}" aria-label="${t("r.pk.remove", { name: esc(p.name) })}" title="${t("r.pk.remove", { name: esc(p.name) })}">×</button>` : ""}</td></tr>`).join("")}</tbody>`;
+    };
+    $("#pkBody", root).innerHTML = RSession.state !== "ready" ? "" : `<table class="r-table files-table pk-table">
+      <thead><tr><th class="fl-check"></th><th>${t("r.name")}</th><th class="fl-h-size">${t("r.pk.version")}</th><th></th></tr></thead>
+      ${group("user", t("r.pk.user"))}${group("app", t("r.pk.app"))}${group("base", t("r.pk.base"))}</table>
+      ${RSession.pkgs.some(p => p.where === "user") || q ? "" : `<p class="rw-empty">${t("r.pk.none")}</p>`}`;
+    ["pkInstall", "pkFile"].forEach(id => { $("#" + id, root).disabled = RSession.state !== "ready"; });
+  }
+  $("#pkQ", root).addEventListener("input", paintPkgs);
+  $("#pkBody", root).addEventListener("change", e => {
+    const n = e.target.dataset.load; if (!n) return;
+    RSession.run(e.target.checked ? `library(${n})` : `detach("package:${n}", unload = TRUE)`);
+  });
+  $("#pkBody", root).addEventListener("click", async e => {
+    const h = e.target.closest("[data-pkhelp]");
+    if (h){ RSession.run(`help(package = "${h.dataset.pkhelp}")`); return; }
+    const d = e.target.closest("[data-pkdel]");
+    if (d){
+      const name = d.dataset.pkdel;
+      const r = await rDialog({ title: t("r.pk.removeTitle", { name }), message: esc(t("r.pk.removeMsg")),
+        buttons: [{ id: "cancel", label: t("r.cancel") }, { id: "ok", label: t("r.pk.removeBtn"), primary: true, danger: true }] });
+      if (r && r.button === "ok") RSession.run(`remove.packages("${name}", lib = .libPaths()[1])`);
+    }
+  });
+  $("#pkInstall", root).addEventListener("click", async () => {
+    const r = await rDialog({ title: t("r.pk.installTitle"), message: esc(t("r.pk.installMsg")), value: "",
+      validate: async v => v.split(/[\s,;]+/).filter(Boolean).every(x => /^[A-Za-z][A-Za-z0-9.]*$/.test(x)) && v ? "" : t("r.pk.badNames") });
+    if (!r || r.button !== "ok") return;
+    const names = r.value.split(/[\s,;]+/).filter(Boolean);
+    RSession.run(`install.packages(${names.length === 1 ? JSON.stringify(names[0]) : `c(${names.map(n => JSON.stringify(n)).join(", ")})`})`);
+  });
+  $("#pkFile", root).addEventListener("click", () => $("#pkIn", root).click());
+  $("#pkIn", root).addEventListener("change", async e => {
+    const f = e.target.files[0]; e.target.value = ""; if (!f) return;
+    const err = await RSession.installFile(new Uint8Array(await f.arrayBuffer()));
+    if (err) rAlert(t("r.fl.errorTitle"), err);
+    else rAlert(t("r.pk.installedTitle"), t("r.pk.installedMsg"));
+  });
 
   /* ---------- Files ---------- */
   const fmtSize = n => n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`;
@@ -520,7 +627,7 @@ PAGES.r = function RPage(root){
       <tbody>${up}${files.map(f => `
         <tr${ui.sel.has(f.name) ? ' class="sel"' : ""}>
           <td class="fl-check"><input type="checkbox" data-sel="${esc(f.name)}" aria-label="${t("r.fl.select", { name: esc(f.name) })}"${ui.sel.has(f.name) ? " checked" : ""}></td>
-          <td class="f-name"><button class="fl-name link-btn" type="button" data-${f.dir ? "go" : "open"}="${esc(f.name)}">${f.dir ? ICON_DIR : ICON_FILE}${esc(f.name)}</button>${/\.(csv|tsv)$/i.test(f.name) ? ` <button class="link-btn fl-import" type="button" data-import="${esc(f.name)}">${t("r.fl.import")}</button>` : ""}</td>
+          <td class="f-name"><button class="fl-name link-btn" type="button" data-${f.dir ? "go" : "open"}="${esc(f.name)}">${f.dir ? ICON_DIR : ICON_FILE}${esc(f.name)}</button>${/\.(csv|tsv|xlsx|xls)$/i.test(f.name) ? ` <button class="link-btn fl-import" type="button" data-import="${esc(f.name)}">${t("r.fl.import")}</button>` : ""}</td>
           <td class="f-size">${f.dir ? "" : fmtSize(f.size)}</td>
           <td class="f-date">${fmtDate(f.mtime)}</td>
         </tr>`).join("")}</tbody></table>
@@ -638,6 +745,26 @@ PAGES.r = function RPage(root){
     document.body.appendChild(box);
   }
   const rName = n => /^[A-Za-z.][A-Za-z0-9._]*$/.test(n) && !/^\.\d/.test(n) ? n : "data";
+  /* Import: read a CSV, TSV or Excel file into an object named after it and show it in Data
+     (an Excel file with several sheets asks which one). */
+  async function importFile(name, anchor){
+    const v = rName(name.replace(/\.(csv|tsv|xlsx|xls)$/i, "").replace(/[^A-Za-z0-9._]/g, "_"));
+    const path = JSON.stringify(tilde(fullPath(name)));
+    if (!/\.xlsx?$/i.test(name)){
+      RSession.run(`${v} <- ${/\.tsv$/i.test(name) ? "read.delim" : "read.csv"}(${path})\nView(${v})`);
+      return;
+    }
+    let sheet = "";
+    if (/\.xlsx$/i.test(name)){
+      const sheets = await RSession.strings(`tryCatch(readxl::excel_sheets(${path}), error = function(e) character())`);
+      if (sheets.length > 1){
+        const pick = await rMenu(anchor, sheets.map((s, i) => ({ id: String(i), label: s })));
+        if (pick == null) return;
+        sheet = `, sheet = ${JSON.stringify(sheets[+pick])}`;
+      }
+    }
+    RSession.run(`library(readxl)\n${v} <- read_excel(${path}${sheet})\nView(${v})`);
+  }
 
   $("#filesBody", root).addEventListener("click", async e => {
     const sortBtn = e.target.closest("[data-sort]");
@@ -645,16 +772,12 @@ PAGES.r = function RPage(root){
     const go = e.target.closest("[data-go]");
     if (go){ const d = go.dataset.go; ui.sel.clear(); await RSession.setDir(d.startsWith("/") ? d : fullPath(d)); return; }
     const imp = e.target.closest("[data-import]");
-    if (imp){
-      const name = imp.dataset.import, v = rName(name.replace(/\.(csv|tsv)$/i, "").replace(/[^A-Za-z0-9._]/g, "_"));
-      const path = tilde(fullPath(name)), fn = /\.tsv$/i.test(name) ? "read.delim" : "read.csv";
-      RSession.run(`${v} <- ${fn}(${JSON.stringify(path)})\nView(${v})`);
-      return;
-    }
+    if (imp){ importFile(imp.dataset.import, imp); return; }
     const open = e.target.closest("[data-open]");
     if (open){
       const name = open.dataset.open, path = fullPath(name), f = RSession.files.find(x => x.name === name);
       if (IMAGE_EXT.test(name)){ const bytes = await RSession.readFile(path); if (bytes) previewImage(name, bytes); }
+      else if (/\.xlsx?$/i.test(name)) importFile(name, open);
       else if (TEXT_EXT.test(name) || (f && f.size < 2e6 && !/\.(rds|rdata|rda|zip|gz|xlsx?|pdf)$/i.test(name))) openFile(path);
       else { const bytes = await RSession.readFile(path); if (bytes) download(name, new Blob([bytes])); }
     }
@@ -701,6 +824,7 @@ PAGES.r = function RPage(root){
   flPanel.addEventListener("drop", e => { e.preventDefault(); flPanel.classList.remove("fl-drop"); upload([...e.dataTransfer.files]); });
 
   /* ---------- restart ---------- */
+  $("#rStop", root).addEventListener("click", () => RSession.stop());
   const restartBtn = $("#rRestart", root);
   restartBtn.addEventListener("click", () => {
     if (!restartBtn.dataset.armed){
@@ -716,12 +840,13 @@ PAGES.r = function RPage(root){
   /* ---------- session events ---------- */
   const off = RSession.on((type, data) => {
     if (type === "out"){ const stick = nearBottom(); conOut.appendChild(lineEl(data)); if (conOut.childElementCount > 4000) conOut.firstChild.remove(); if (stick || data.kind === "echo") conOut.scrollTop = conOut.scrollHeight; }
-    else if (type === "state" || type === "prompt"){ paintStatus(); if (type === "state"){ paintFiles(); paintTabs(); if (RSession.state === "ready") runInbox(); } }
+    else if (type === "state" || type === "prompt"){ paintStatus(); if (type === "state"){ paintFiles(); paintTabs(); paintPkgs(); if (RSession.state === "ready") runInbox(); } }
     else if (type === "plot"){ if (data && data.fresh) showTab("plots"); else if (ui.tab === "plots") paintPlot(); }
     else if (type === "env") paintEnv();
     else if (type === "files") paintFiles();
     else if (type === "help"){ if (ui.help) ui.helpBack.push(ui.help); if (ui.helpBack.length > 30) ui.helpBack.shift(); ui.help = data; paintHelp(); showTab("help"); }
-    else if (type === "view"){ ui.view = data; paintView(); showTab("data"); }
+    else if (type === "view"){ ui.view = { ...data, from: 1, sort: 0, desc: false, page: null }; paintView(); showTab("data"); loadView(); }
+    else if (type === "pkgs") paintPkgs();
   });
 
   // options(width) follows the console's width
@@ -739,7 +864,7 @@ PAGES.r = function RPage(root){
   }
   PAGES.r.runInbox = runInbox;
 
-  paintTabs(); paintConsole(); paintStatus(); paintEnv(); paintHelp(); paintView(); paintFiles(); showTab(ui.tab);
+  paintTabs(); paintConsole(); paintStatus(); paintEnv(); paintHelp(); paintView(); paintFiles(); paintPkgs(); showTab(ui.tab);
   RSession.start().then(ok => { if (ok) runInbox(); });
   if (!rInbox) conIn.focus({ preventScroll: true });
 
