@@ -26,7 +26,12 @@
      "help"    — { title, html } or { title, text }
      "view"    — { title, total, columns, rows } from View(x)
      "env"     — RSession.env changed
-     "files"   — RSession.files changed
+     "files"   — the Files tab changed (RSession.files, RSession.dir, RSession.cwd)
+
+   Files: the home folder (/home/web_user) is kept in the browser's storage
+   (IndexedDB, through webR's IDBFS), so files and folders survive Restart R
+   and reloading the app. RSession.persistent says whether that worked; if the
+   browser refuses storage, files live only as long as the session.
    ============================================================ */
 const RSession = (() => {
   const BASE = "https://r.probest.invalid/";       // never contacted: every request is answered locally
@@ -44,8 +49,11 @@ const RSession = (() => {
     plots: [],                 // [{ image: <canvas> }], one per plot page
     plotIndex: -1,
     env: [],                   // [{ name, cls, desc, value, frame }]
-    files: [],                 // [{ name, dir, size }]
-    cwd: "/home/web_user",
+    files: [],                 // the folder shown in the Files tab: [{ name, dir, size, mtime }]
+    dir: "",                   // that folder ("" until R has started: the home folder)
+    cwd: "/home/web_user",     // R's working directory
+    home: "/home/web_user",
+    persistent: false,         // the home folder is kept in the browser's storage
     plotSize: [0, 0],
     width: 0,
     versions: {},
@@ -60,6 +68,16 @@ const RSession = (() => {
     emit("out", line);
   };
 
+  const withTimeout = (promise, ms) => Promise.race([promise, new Promise((_, no) => setTimeout(() => no(new Error("timed out")), ms))]);
+  /* Can this page keep data in IndexedDB? (Some browsers refuse it, e.g. in private windows.) */
+  const storageWorks = () => new Promise(resolve => {
+    try {
+      const req = indexedDB.open("probest-check");
+      req.onsuccess = () => { req.result.close(); resolve(true); };
+      req.onerror = () => resolve(false);
+      setTimeout(() => resolve(false), 3000);
+    } catch (e){ resolve(false); }
+  });
   const packEl = () => document.getElementById("r-pack");
   const available = () => !!packEl() && typeof DecompressionStream === "function";
 
@@ -158,6 +176,16 @@ const imp=self.importScripts;self.importScripts=(...u)=>imp(...u.map(map));
           window.Worker = PageWorker; XMLHttpRequest.prototype.open = xhrOpen;
         }
         await webR.evalRVoid(SETUP_R);
+        // keep the home folder in the browser's storage (IndexedDB), if the browser allows it.
+        // Loading must finish before anything is saved back, or the saved files would be replaced.
+        S.persistent = false;
+        try {
+          if (!(await storageWorks())) throw new Error("IndexedDB is not available");
+          await webR.FS.mount("IDBFS", {}, S.home);
+          await withTimeout(webR.FS.syncfs(true), 10000);
+          await webR.evalRVoid(`setwd("${S.home}")`);
+          S.persistent = true;
+        } catch (e){ console.warn("Files are not kept in this browser: " + (e && e.message)); }
         // sizes measured while R was starting
         if (S.plotSize[0]) await webR.evalRVoid(`assign(".size", c(${S.plotSize[0]}, ${S.plotSize[1]}), envir = as.environment("probest:tools"))`);
         if (S.width) await webR.evalRVoid(`options(width = ${S.width})`);
@@ -245,12 +273,20 @@ local({
     }))
   }, envir = tools_env)
 
-  # the Files tab: the working directory
-  assign(".files", function() {
-    f <- setdiff(list.files(getwd(), all.files = FALSE, include.dirs = TRUE), "default.profraw")
-    i <- file.info(file.path(getwd(), f))
-    c(getwd(), as.vector(rbind(f, ifelse(i$isdir, "1", "0"), format(i$size, scientific = FALSE, trim = TRUE))))
+  # the Files tab: a folder's contents (name, folder?, size, modified), after the folder itself,
+  # the working directory and the home folder
+  assign(".ls", function(dir) {
+    dir <- normalizePath(dir, mustWork = TRUE)
+    if (!dir.exists(dir)) stop("not a folder: ", dir)
+    f <- setdiff(list.files(dir, all.files = FALSE, include.dirs = TRUE), "default.profraw")
+    i <- file.info(file.path(dir, f))
+    c(dir, getwd(), normalizePath("~"),
+      as.vector(rbind(f, ifelse(i$isdir, "1", "0"), format(i$size, scientific = FALSE, trim = TRUE),
+                      format(floor(as.numeric(i$mtime)), scientific = FALSE, trim = TRUE))))
   }, envir = tools_env)
+  # a file operation: "" when it worked, the reason when it didn't
+  assign(".try", function(expr) tryCatch({ force(expr); "" },
+    error = function(e) conditionMessage(e), warning = function(w) conditionMessage(w)), envir = tools_env)
 
   # q() would end R for good in this page: point to Restart R instead
   quit_here <- function(...) cat("To start a new, empty session use the Restart R button; q() isn't available here.\n")
@@ -319,7 +355,7 @@ invisible(NULL)
     if (refreshing){ refreshAgain = true; return; }
     refreshing = true;
     try {
-      do { refreshAgain = false; await Promise.all([refreshEnv(), refreshFiles()]); } while (refreshAgain);
+      do { refreshAgain = false; await sync(); await Promise.all([refreshEnv(), refreshFiles()]); } while (refreshAgain);
     } finally { refreshing = false; }
   }
   async function strings(code){
@@ -332,14 +368,17 @@ invisible(NULL)
     for (let i = 0; i + 4 < v.length; i += 5) env.push({ name: v[i], cls: v[i + 1], desc: v[i + 2], value: v[i + 3], frame: v[i + 4] === "1" });
     S.env = env; emit("env");
   }
-  async function refreshFiles(){
-    const v = await strings(`get(".files", envir = as.environment("probest:tools"))()`);
-    if (!v.length) return;
-    S.cwd = v[0];
+  /* List the folder shown in the Files tab (or another one, which then becomes the shown one).
+     A folder that no longer exists falls back to the home folder. */
+  async function refreshFiles(dir = S.dir || S.home){
+    let v = await strings(`get(".ls", envir = as.environment("probest:tools"))(${rString(dir)})`);
+    if (!v.length && dir !== S.home) v = await strings(`get(".ls", envir = as.environment("probest:tools"))(${rString(S.home)})`);
+    if (!v.length) return false;
+    [S.dir, S.cwd, S.home] = v;
     const files = [];
-    for (let i = 1; i + 2 < v.length; i += 3) files.push({ name: v[i], dir: v[i + 1] === "1", size: +v[i + 2] });
-    files.sort((a, b) => (b.dir - a.dir) || a.name.localeCompare(b.name));
+    for (let i = 3; i + 3 < v.length; i += 4) files.push({ name: v[i], dir: v[i + 1] === "1", size: +v[i + 2], mtime: +v[i + 3] * 1000 });
     S.files = files; emit("files");
+    return true;
   }
   const rString = s => JSON.stringify(String(s));          // a JSON string is also a valid R string
 
@@ -428,21 +467,63 @@ invisible(NULL)
     if (webR && S.state === "ready") webR.evalRVoid(`get("View", envir = as.environment("probest:tools"))(get(${rString(name)}, envir = globalenv()), ${rString(name)})`).catch(() => {});
   }
 
-  /* ---------- files ---------- */
-  async function writeFile(name, bytes){
-    if (!webR) return;
-    await webR.FS.writeFile(S.cwd + "/" + name, new Uint8Array(bytes));
-    refreshFiles();
+  /* ---------- files ----------
+     Paths are absolute ("/home/web_user/data/a.csv"). Operations go through R, so they see the
+     same file system as R code; each returns "" when it worked, or the reason it didn't. */
+  const join = (dir, name) => dir.replace(/\/+$/, "") + "/" + name;
+  const baseName = p => p.replace(/\/+$/, "").split("/").pop();
+  const dirName = p => p.replace(/\/+$/, "").replace(/\/[^/]*$/, "") || "/";
+  /* Save the home folder to the browser's storage. One save at a time (webR warns about overlapping ones). */
+  let syncing = Promise.resolve();
+  function sync(){
+    const w = webR;
+    if (!w || !S.persistent) return syncing;
+    return (syncing = syncing.then(() => withTimeout(w.FS.syncfs(false), 10000)).catch(e => console.warn("Saving files: " + (e && e.message))));
   }
-  async function readFile(name){ return webR ? webR.FS.readFile(S.cwd + "/" + name) : null; }
-  async function removeFile(name){
-    if (webR) await webR.evalRVoid(`unlink(${rString(name)}, recursive = TRUE)`).catch(() => {});
-    refreshFiles();
+  async function op(code){
+    if (!webR || S.state !== "ready") return "R is not running";
+    let msg;
+    try { msg = await webR.evalRString(`get(".try", envir = as.environment("probest:tools"))(local({ ${code} }))`); }
+    catch (e){ msg = e && e.message || String(e); }
+    await sync(); await refreshFiles();
+    return msg;
   }
+  const exists = async path => (await strings(`as.character(file.exists(${rString(path)}))`))[0] === "TRUE";
+  const isDir = async path => (await strings(`as.character(dir.exists(${rString(path)}))`))[0] === "TRUE";
+  const mkdir = path => op(`if (file.exists(${rString(path)})) stop("already exists"); dir.create(${rString(path)}, recursive = TRUE)`);
+  const rename = (from, to) => op(`if (file.exists(${rString(to)})) stop("already exists"); if (!file.rename(${rString(from)}, ${rString(to)})) stop("could not rename")`);
+  /* Copy a file or a folder (with what is inside) to a new path. */
+  const copy = (from, to) => op(`f <- ${rString(from)}; to <- ${rString(to)}
+    if (file.exists(to)) stop("already exists")
+    if (dir.exists(f)) { dir.create(to); ok <- all(file.copy(list.files(f, full.names = TRUE, all.files = TRUE, no.. = TRUE), to, recursive = TRUE, copy.date = TRUE)) }
+    else ok <- file.copy(f, to, copy.date = TRUE)
+    if (!ok) stop("could not copy")`);
+  /* Move files and folders into another folder. */
+  const move = (paths, toDir) => op(`to <- ${rString(toDir)}; if (!dir.exists(to)) stop("not a folder: ", to)
+    for (f in c(${paths.map(rString).join(", ")})) {
+      d <- file.path(to, basename(f))
+      if (normalizePath(f) == normalizePath(to) || startsWith(normalizePath(to), paste0(normalizePath(f), "/"))) stop("can't move a folder into itself")
+      if (file.exists(d)) stop(basename(f), ": already exists in ", to)
+      if (!file.rename(f, d)) stop("could not move ", basename(f))
+    }`);
+  const remove = paths => op(`unlink(c(${paths.map(rString).join(", ")}), recursive = TRUE)`);
+  async function writeFile(path, bytes){
+    if (!webR) return "R is not running";
+    try { await webR.FS.writeFile(path, bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)); }
+    catch (e){ return e && e.message || "could not write"; }
+    await sync(); await refreshFiles();
+    return "";
+  }
+  async function readFile(path){ return webR ? webR.FS.readFile(path) : null; }
+  /* Every file under a folder, as paths relative to it (for downloading a folder as a .zip). */
+  const tree = dir => strings(`list.files(${rString(dir)}, recursive = TRUE, all.files = TRUE)`);
+  function setDir(dir){ return refreshFiles(dir); }
 
   /* ---------- restart ---------- */
   async function restart(){
     if (starting) await starting;
+    // save the files first; R may be stuck in a loop (that is often why it is restarted), so don't wait long
+    await Promise.race([sync(), new Promise(r => setTimeout(r, 1500))]);
     const old = webR; webR = null;
     if (old){ try { old.close(); } catch (e){} }
     S.waiting = false; S.queue.length = 0; S.env = []; S.files = [];
@@ -458,9 +539,11 @@ invisible(NULL)
     get transcript(){ return S.transcript; }, get history(){ return S.history; },
     get plots(){ return S.plots; }, get plotIndex(){ return S.plotIndex; },
     get env(){ return S.env; }, get files(){ return S.files; }, get cwd(){ return S.cwd; },
+    get dir(){ return S.dir || S.home; }, get home(){ return S.home; }, get persistent(){ return S.persistent; },
     get versions(){ return S.versions; },
     available, start, run, busy, restart, complete, setPlotSize, setWidth,
-    showPlot, clearPlots, help, view, writeFile, readFile, removeFile,
+    showPlot, clearPlots, help, view,
+    join, baseName, dirName, setDir, refreshFiles, exists, isDir, mkdir, rename, copy, move, remove, writeFile, readFile, tree,
     clearTranscript(){ S.transcript.length = 0; },
     on(f){ subs.add(f); return () => subs.delete(f); },
   };
