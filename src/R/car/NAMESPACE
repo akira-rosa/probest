@@ -1,0 +1,5 @@
+export(vif, leveneTest)
+S3method(vif, default)
+S3method(leveneTest, default)
+S3method(leveneTest, formula)
+S3method(leveneTest, lm)

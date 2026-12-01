@@ -1,0 +1,10 @@
+Package: readxl
+Version: 0.1.0
+Title: Read Excel Files (Probest's Base R Version)
+Description: read_excel() and excel_sheets() for .xlsx files, written in base R
+    for the Probest R console, with the same arguments as the readxl package.
+    It returns a data frame. Old .xls files are not supported.
+Author: L. Akira Rosa
+Maintainer: L. Akira Rosa
+License: MIT
+Encoding: UTF-8

@@ -1,0 +1,10 @@
+Package: car
+Version: 0.1.0
+Title: vif() and leveneTest() (Probest's Base R Version)
+Description: Two functions of the car package, written in base R for the Probest
+    R console: vif() (variance inflation factors, generalized for factors) and
+    leveneTest() (Levene's test for homogeneity of variance).
+Author: L. Akira Rosa
+Maintainer: L. Akira Rosa
+License: MIT
+Encoding: UTF-8

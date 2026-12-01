@@ -54,6 +54,7 @@ const RSession = (() => {
     cwd: "/home/web_user",     // R's working directory
     home: "/home/web_user",
     persistent: false,         // the home folder is kept in the browser's storage
+    pkgs: [],                  // installed packages: [{ name, version, title, where: user|app|base, loaded }]
     plotSize: [0, 0],
     width: 0,
     versions: {},
@@ -68,6 +69,14 @@ const RSession = (() => {
     emit("out", line);
   };
 
+  const PKG_SRC = "/probest/src", PKG_LIB = "/probest/library";
+  async function mkdirs(dir){
+    let p = "";
+    for (const seg of dir.split("/").filter(Boolean)){
+      p += "/" + seg;
+      try { await webR.FS.mkdir(p); } catch (e){ /* already there */ }
+    }
+  }
   const withTimeout = (promise, ms) => Promise.race([promise, new Promise((_, no) => setTimeout(() => no(new Error("timed out")), ms))]);
   /* Can this page keep data in IndexedDB? (Some browsers refuse it, e.g. in private windows.) */
   const storageWorks = () => new Promise(resolve => {
@@ -103,12 +112,13 @@ const RSession = (() => {
   function readPack(buf){
     const headLen = new DataView(buf).getUint32(0, true);
     const index = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, headLen)));
-    const start = 4 + headLen, files = {}, texts = {};
+    const start = 4 + headLen, files = {}, texts = {}, rpkgs = {};
     for (const [name, off, len] of index){
       if (name === "webr.js" || name === "webr-worker.js") texts[name] = new TextDecoder().decode(new Uint8Array(buf, start + off, len));
+      else if (name.startsWith("probest/R/")) rpkgs[name.slice(10)] = new Uint8Array(buf.slice(start + off, start + off + len));
       else files[name] = buf.slice(start + off, start + off + len);         // a copy, handed over to the worker
     }
-    return { files, texts };
+    return { files, texts, rpkgs };
   }
 
   /* Runs in the worker before webR's own code. The page sends the files in the first
@@ -157,7 +167,7 @@ const imp=self.importScripts;self.importScripts=(...u)=>imp(...u.map(map));
       try {
         const el = packEl();
         S.versions = { r: el.dataset.r, webr: el.dataset.webr };
-        const { files, texts } = readPack(await unpack());
+        const { files, texts, rpkgs } = readPack(await unpack());
         if (typeof WebRLib === "undefined") await loadScript(texts["webr.js"]);
         const workerUrl = URL.createObjectURL(new Blob([WORKER_PRELUDE + texts["webr-worker.js"]], { type: "text/javascript" }));
 
@@ -186,6 +196,14 @@ const imp=self.importScripts;self.importScripts=(...u)=>imp(...u.map(map));
           await webR.evalRVoid(`setwd("${S.home}")`);
           S.persistent = true;
         } catch (e){ console.warn("Files are not kept in this browser: " + (e && e.message)); }
+        // the app's own packages (src/R: readxl, car) are installed for this session; packages the
+        // user installs go to ~/.probest/library, kept with the other files
+        for (const [rel, bytes] of Object.entries(rpkgs)){
+          const path = PKG_SRC + "/" + rel;
+          await mkdirs(path.slice(0, path.lastIndexOf("/")));
+          await webR.FS.writeFile(path, bytes);
+        }
+        await webR.evalRVoid(`get(".setup_library", envir = as.environment("probest:tools"))(${rString(PKG_SRC)}, ${rString(PKG_LIB)}, ${rString(S.home + "/.probest/library")})`);
         // sizes measured while R was starting
         if (S.plotSize[0]) await webR.evalRVoid(`assign(".size", c(${S.plotSize[0]}, ${S.plotSize[1]}), envir = as.environment("probest:tools"))`);
         if (S.width) await webR.evalRVoid(`options(width = ${S.width})`);
@@ -238,17 +256,37 @@ local({
   }
   registerS3method("print", "help_files_with_topic", help_print, envir = asNamespace("utils"))
 
-  # View(x): the first 1000 rows, as CSV, for the Data tab
+  # View(x): the Data tab asks for one page of rows at a time (sorted by a column, if asked),
+  # so data sets of any size can be browsed. The last few viewed tables are kept.
+  views <- new.env(); view_ids <- character()
   assign("View", function(x, title) {
     if (missing(title)) title <- paste(deparse(substitute(x))[1], collapse = "")
     if (!is.data.frame(x)) x <- as.data.frame(x)
-    total <- nrow(x)
-    if (total > 1000) x <- x[seq_len(1000), , drop = FALSE]
-    f <- tempfile(fileext = ".csv")
-    writeLines(paste0("%%probest:view%%", total, "%%", title), f)
-    suppressWarnings(utils::write.table(x, f, sep = ",", qmethod = "double", col.names = NA, append = TRUE))
+    id <- paste0("v", length(view_ids) + 1)
+    assign(id, x, envir = views); view_ids <<- c(view_ids, id)
+    if (length(view_ids) > 5) { rm(list = view_ids[1], envir = views); view_ids <<- view_ids[-1] }
+    f <- tempfile(fileext = ".txt")
+    writeLines(paste0("%%probest:view%%", id, "%%", nrow(x), "%%", ncol(x), "%%", title), f)
     file.show(f, title = title, delete.file = TRUE)
     invisible(NULL)
+  }, envir = tools_env)
+  assign(".view_page", function(id, from, n, sort = 0L, desc = FALSE) {
+    x <- get(id, envir = views)
+    o <- if (sort > 0) order(x[[sort]], decreasing = desc, na.last = TRUE) else seq_len(nrow(x))
+    idx <- o[seq.int(from, length.out = max(0, min(n, nrow(x) - from + 1)))]
+    page <- x[idx, , drop = FALSE]
+    cols <- lapply(page, function(v) {
+      if (is.list(v)) vapply(v, function(e) paste(utils::capture.output(utils::str(e, give.head = FALSE))[1], collapse = ""), "")
+      else if (is.numeric(v) && !is.integer(v)) ifelse(is.na(v), "NA", format(v, digits = 7, trim = TRUE, drop0trailing = TRUE))
+      else ifelse(is.na(v), "NA", as.character(v))
+    })
+    rn <- if (.row_names_info(x) < 0) as.character(idx) else rownames(x)[idx]
+    out <- data.frame(rn, cols, check.names = FALSE, stringsAsFactors = FALSE)
+    names(out) <- c("", names(x))
+    con <- textConnection("csv", "w", local = TRUE)
+    utils::write.table(out, con, sep = ",", qmethod = "double", row.names = FALSE)
+    close(con)
+    paste(csv, collapse = "\n")
   }, envir = tools_env)
 
   # the Environment tab: name, class, short description, value
@@ -287,6 +325,113 @@ local({
   # a file operation: "" when it worked, the reason when it didn't
   assign(".try", function(expr) tryCatch({ force(expr); "" },
     error = function(e) conditionMessage(e), warning = function(w) conditionMessage(w)), envir = tools_env)
+
+  # ---------- packages ----------
+  # Build an installed package from its source folder (DESCRIPTION, NAMESPACE, R/*.R), in this R:
+  # the same steps as R CMD INSTALL for a package with only R code.
+  build_pkg <- function(src, lib) {
+    name <- read.dcf(file.path(src, "DESCRIPTION"), fields = "Package")[1, 1]
+    dest <- file.path(lib, name)
+    unlink(dest, recursive = TRUE)
+    dir.create(file.path(dest, "R"), recursive = TRUE); dir.create(file.path(dest, "Meta"))
+    desc <- read.dcf(file.path(src, "DESCRIPTION"))
+    desc <- cbind(desc, Built = paste0("R ", getRversion(), "; ; ", format(Sys.time(), tz = "UTC", usetz = TRUE), "; unix"))
+    write.dcf(desc, file.path(dest, "DESCRIPTION"))
+    file.copy(file.path(src, "NAMESPACE"), dest)
+    code <- unlist(lapply(sort(list.files(file.path(src, "R"), pattern = "[.][Rr]$", full.names = TRUE)), readLines, warn = FALSE))
+    writeLines(code, file.path(dest, "R", name))
+    saveRDS(tools:::.split_description(tools:::.read_description(file.path(dest, "DESCRIPTION"))), file.path(dest, "Meta", "package.rds"))
+    saveRDS(parseNamespaceFile(name, lib, mustExist = FALSE), file.path(dest, "Meta", "nsInfo.rds"))
+    tools:::code2LazyLoadDB(name, lib.loc = lib)
+    file.copy(file.path(R.home("share"), "R", "nspackloader.R"), file.path(dest, "R", name), overwrite = TRUE)
+    invisible(name)
+  }
+  assign(".setup_library", function(src, lib, user) {
+    dir.create(lib, recursive = TRUE, showWarnings = FALSE)
+    for (d in list.dirs(src, recursive = FALSE)) try(build_pkg(d, lib))
+    dir.create(user, recursive = TRUE, showWarnings = FALSE)
+    .libPaths(c(user, lib, .libPaths()))
+    assign(".libs", c(user = user, app = lib), envir = as.environment("probest:tools"))
+  }, envir = tools_env)
+
+  # install.packages() downloads webR builds of CRAN packages (needs the internet) into ~/.probest/library,
+  # where they are kept with the other files. The app's own readxl and car don't count as installed,
+  # so the real ones can be installed over them.
+  assign("install.packages", function(pkgs, lib = NULL, repos = getOption("webr_pkg_repos"), ...) {
+    if (missing(pkgs) || !length(pkgs)) stop("name the packages, e.g. install.packages('ggplot2')", call. = FALSE)
+    libs <- get(".libs", envir = as.environment("probest:tools"))
+    if (is.null(lib)) lib <- libs[["user"]]
+    old <- .libPaths(); on.exit(.libPaths(old))
+    .libPaths(setdiff(old, libs[["app"]]))
+    for (p in pkgs) {
+      if (length(find.package(p, lib.loc = setdiff(old, libs[["app"]]), quiet = TRUE))) { message(p, " is already installed"); next }
+      message("Installing ", p, " (and what it needs) from ", repos, " …")
+      problems <- character()
+      err <- tryCatch(withCallingHandlers(webr::install(p, repos = repos, lib = lib, mount = FALSE),
+          warning = function(w) { problems <<- c(problems, conditionMessage(w)); invokeRestart("muffleWarning") }),
+        error = function(e) conditionMessage(e))
+      if (length(find.package(p, lib.loc = lib, quiet = TRUE))) {
+        message(p, " installed. Load it with library(", p, ").")
+      } else {
+        why <- c(if (is.character(err)) err, problems)
+        message("Could not install ", p, if (length(why)) paste0(": ", why[length(why)]))
+        if (any(grepl("download|cannot open|internet|URL", why, ignore.case = TRUE)))
+          message("Installing packages needs an internet connection; once installed they work offline.")
+      }
+    }
+    invisible(NULL)
+  }, envir = tools_env)
+  # a webR binary package (.tgz) from a file, for when there is no internet
+  assign(".install_file", function(path) {
+    lib <- get(".libs", envir = as.environment("probest:tools"))[["user"]]
+    files <- utils::untar(path, list = TRUE, tar = "internal")
+    name <- sub("/.*$", "", files[1])
+    if (!any(files == paste0(name, "/DESCRIPTION")) || !any(startsWith(files, paste0(name, "/Meta/"))))
+      stop("this isn't an installed (binary) R package for webR", call. = FALSE)
+    unlink(file.path(lib, name), recursive = TRUE)
+    utils::untar(path, exdir = lib, tar = "internal")
+    name
+  }, envir = tools_env)
+  # the Packages tab: name, version, title, where it comes from, whether it is loaded
+  assign(".pkgs", function() {
+    libs <- get(".libs", envir = as.environment("probest:tools"))
+    ip <- installed.packages(fields = "Title", noCache = TRUE)
+    ip <- ip[!duplicated(ip[, "Package"]), , drop = FALSE]
+    where <- ifelse(ip[, "LibPath"] == libs[["user"]], "user", ifelse(ip[, "LibPath"] == libs[["app"]], "app", "base"))
+    loaded <- paste0("package:", ip[, "Package"]) %in% search()
+    title <- gsub("\\s+", " ", ip[, "Title"]); title[is.na(title)] <- ""
+    as.vector(rbind(ip[, "Package"], ip[, "Version"], title, where, ifelse(loaded, "1", "0")))
+  }, envir = tools_env)
+
+  # ---------- Stop: the workspace is saved after every command, to be put back after a stop ----------
+  assign(".snapshot", function(dir) {
+    e <- globalenv(); nm <- ls(e, all.names = TRUE)
+    size <- sum(vapply(nm, function(n) as.numeric(utils::object.size(get(n, envir = e))), 0))
+    dir.create(dir, recursive = TRUE, showWarnings = FALSE)
+    if (size > 200e6) { unlink(file.path(dir, "session.RData")); return("") }
+    save(list = nm, envir = e, file = file.path(dir, "session.RData"), compress = FALSE)
+    attached <- sub("^package:", "", grep("^package:", search(), value = TRUE))
+    saveRDS(list(wd = getwd(), packages = rev(attached)), file.path(dir, "session-info.rds"))
+    ""
+  }, envir = tools_env)
+  assign(".restore", function(dir) {
+    f <- file.path(dir, "session.RData")
+    if (!file.exists(f)) return("none")
+    load(f, envir = globalenv())
+    info <- tryCatch(readRDS(file.path(dir, "session-info.rds")), error = function(e) NULL)
+    if (!is.null(info)) {
+      try(setwd(info$wd), silent = TRUE)
+      now <- sub("^package:", "", grep("^package:", search(), value = TRUE))
+      for (p in setdiff(info$packages, now)) try(suppressPackageStartupMessages(library(p, character.only = TRUE)), silent = TRUE)
+    }
+    "ok"
+  }, envir = tools_env)
+
+  # readline() and menu() would have to stop R and wait, which a page opened from a file can't do
+  assign("readline", function(prompt = "") stop("readline() can't wait for typed input in this app: ",
+    "put the value in the script instead, e.g. n <- 10", call. = FALSE), envir = tools_env)
+  assign("menu", function(choices, graphics = FALSE, title = NULL) stop("menu() can't wait for a choice in this app: ",
+    "put the choice in the script instead, e.g. option <- 2", call. = FALSE), envir = tools_env)
 
   # q() would end R for good in this page: point to Restart R instead
   quit_here <- function(...) cat("To start a new, empty session use the Restart R button; q() isn't available here.\n")
@@ -355,7 +500,11 @@ invisible(NULL)
     if (refreshing){ refreshAgain = true; return; }
     refreshing = true;
     try {
-      do { refreshAgain = false; await sync(); await Promise.all([refreshEnv(), refreshFiles()]); } while (refreshAgain);
+      do {
+        refreshAgain = false;
+        await snapshot(); await sync();
+        await Promise.all([refreshEnv(), refreshFiles(), refreshPkgs()]);
+      } while (refreshAgain);
     } finally { refreshing = false; }
   }
   async function strings(code){
@@ -433,14 +582,20 @@ invisible(NULL)
     if (d.deleteFile) webR.FS.unlink(d.path).catch(() => {});
     const title = String(d.title || "").replace(/^R Help on /, "");
     if (text.startsWith("<!--probest:help")) emit("help", { title, html: text, pkg: (text.match(/^<!--probest:help (\S+)-->/) || [])[1] });
-    else if (text.startsWith("%%probest:view%%")) emit("view", parseView(text));
+    else if (text.startsWith("%%probest:view%%")){
+      const [id, total, ncol, ...title] = text.trim().slice(16).split("%%");
+      emit("view", { id, total: +total, ncol: +ncol, title: title.join("%%") });
+    }
     else emit("help", { title, text });
   }
-  function parseView(text){
-    const nl = text.indexOf("\n"), head = text.slice(16, nl).split("%%");
-    const rows = parseCSV(text.slice(nl + 1));
-    const columns = rows.shift() || [];
-    return { total: +head[0], title: head.slice(1).join("%%"), columns, rows };
+  /* One page of a viewed table: { columns, rows } (rows start with the row name), or null. */
+  async function viewPage(id, from, n, sort = 0, desc = false){
+    if (!webR || S.state !== "ready") return null;
+    try {
+      const csv = await webR.evalRString(`get(".view_page", envir = as.environment("probest:tools"))(${rString(id)}, ${from}, ${n}, ${sort}L, ${desc ? "TRUE" : "FALSE"})`);
+      const rows = parseCSV(csv);
+      return { columns: rows.shift() || [], rows };
+    } catch (e){ return null; }
   }
   function parseCSV(s){
     const rows = []; let row = [], cell = "", q = false;
@@ -465,6 +620,50 @@ invisible(NULL)
   }
   function view(name){
     if (webR && S.state === "ready") webR.evalRVoid(`get("View", envir = as.environment("probest:tools"))(get(${rString(name)}, envir = globalenv()), ${rString(name)})`).catch(() => {});
+  }
+
+  /* ---------- Stop ----------
+     A page opened from a file can't interrupt R (that needs cross-origin isolation, which only a web
+     server can give). So after every command the workspace is saved (~/.probest/session.RData), and
+     Stop ends R, starts it again with the same files, and loads that save: the objects, the working
+     directory and the loaded packages are as they were before the command that was stopped. */
+  const SNAP = "~/.probest";
+  async function snapshot(){
+    if (webR && S.state === "ready") await webR.evalRVoid(`get(".snapshot", envir = as.environment("probest:tools"))(${rString(SNAP)})`).catch(() => {});
+  }
+  async function stop(){
+    if (!webR || !busy() || S.state !== "ready") return;
+    const old = webR; webR = null;
+    try { old.close(); } catch (e){}
+    S.waiting = false; S.queue.length = 0;
+    out("info", "Stopped.");
+    setState("off");
+    if (!(await start())) return;
+    let res = "";
+    try { res = await webR.evalRString(`get(".restore", envir = as.environment("probest:tools"))(${rString(SNAP)})`); } catch (e){}
+    out("info", res === "ok" ? "The workspace is back as it was before the stopped command."
+      : "There was no saved workspace to put back (it is saved after each command, up to 200 MB).");
+    afterRun();
+  }
+
+  /* ---------- packages ---------- */
+  async function refreshPkgs(){
+    const v = await strings(`get(".pkgs", envir = as.environment("probest:tools"))()`);
+    const list = [];
+    for (let i = 0; i + 4 < v.length; i += 5) list.push({ name: v[i], version: v[i + 1], title: v[i + 2], where: v[i + 3], loaded: v[i + 4] === "1" });
+    list.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
+    S.pkgs = list; emit("pkgs");
+  }
+  /* Install a downloaded webR package (.tgz). Returns "" or the reason it failed. */
+  async function installFile(bytes){
+    if (!webR || S.state !== "ready") return "R is not running";
+    const tmp = "/tmp/probest-package.tgz";
+    await webR.FS.writeFile(tmp, bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes));
+    let msg;
+    try { msg = await webR.evalRString(`get(".try", envir = as.environment("probest:tools"))(get(".install_file", envir = as.environment("probest:tools"))(${rString(tmp)}))`); }
+    catch (e){ msg = e && e.message || String(e); }
+    await sync(); await refreshPkgs();
+    return msg;
   }
 
   /* ---------- files ----------
@@ -541,7 +740,9 @@ invisible(NULL)
     get env(){ return S.env; }, get files(){ return S.files; }, get cwd(){ return S.cwd; },
     get dir(){ return S.dir || S.home; }, get home(){ return S.home; }, get persistent(){ return S.persistent; },
     get versions(){ return S.versions; },
-    available, start, run, busy, restart, complete, setPlotSize, setWidth,
+    get pkgs(){ return S.pkgs; },
+    strings,
+    available, start, run, busy, restart, stop, complete, setPlotSize, setWidth, viewPage, refreshPkgs, installFile,
     showPlot, clearPlots, help, view,
     join, baseName, dirName, setDir, refreshFiles, exists, isDir, mkdir, rename, copy, move, remove, writeFile, readFile, tree,
     clearTranscript(){ S.transcript.length = 0; },
