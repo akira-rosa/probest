@@ -1,14 +1,45 @@
 "use strict";
 /* ============================================================
    Page: R console — real R, offline, laid out like RStudio:
-     script editor (top left) · console (bottom left)
+     scripts in tabs (top left) · console (bottom left)
      Environment · Plots · Help · Data · Files (right)
+   Scripts are kept in this browser (open tabs, their text and which
+   file each one is saved to). The Files tab manages the R session's
+   files: folders, new files, upload, download, rename, copy, move,
+   delete; the home folder is kept in the browser too (session.js).
    The R session itself lives in js/r/session.js and survives
    leaving the page. Every "In R" box on the other pages has a
    "Run in R" button that brings its code here and runs it.
    ============================================================ */
-const R_SCRIPT_KEY = "probest-r-script";
+const R_SCRIPT_KEY = "probest-r-script";     // the single script of earlier versions (read once, then the tabs)
+const R_TABS_KEY = "probest-r-tabs";
 let rInbox = null;              // code sent by a "Run in R" button, run when the page opens
+
+/* Script tabs: [{ id, name, path, text, saved }]. path: the file it is saved to (null: not saved yet);
+   saved: the text as last saved (or opened), to tell whether it has changes. */
+const RTabs = (() => {
+  let list = null, active = 0, counter = 0;
+  function load(){
+    if (list) return;
+    try { const d = JSON.parse(store.get(R_TABS_KEY)); if (d && d.list && d.list.length){ list = d.list; active = d.active; counter = d.counter || 0; } } catch (e){}
+    if (!list){
+      const old = store.get(R_SCRIPT_KEY), text = old ?? t("r.starter");
+      list = [{ id: 1, name: null, n: 1, path: null, text, saved: old == null ? text : "" }]; active = 1; counter = 1;
+    }
+    if (!list.some(x => x.id === active)) active = list[0].id;
+  }
+  const save = () => store.set(R_TABS_KEY, JSON.stringify({ list, active, counter }));
+  return {
+    get list(){ load(); return list; },
+    get active(){ load(); return list.find(x => x.id === active); },
+    set active(id){ active = id; save(); },
+    add(tab){ load(); counter++; const x = { id: Date.now() + counter, n: counter, name: null, path: null, text: "", saved: "", ...tab }; list.push(x); active = x.id; save(); return x; },
+    remove(id){ load(); const i = list.findIndex(x => x.id === id); list.splice(i, 1); if (!list.length) this.add({}); else if (active === id) active = list[Math.max(0, i - 1)].id; save(); },
+    save,
+    title: x => x.path ? RSession.baseName(x.path) : (x.name || t("r.untitled", { n: x.n })),
+    dirty: x => x.path ? x.text !== x.saved : x.text.trim() !== "" && x.text !== x.saved,
+  };
+})();
 
 /* Called by the "Run in R" buttons (ui.js). */
 function openInR(code){
@@ -42,17 +73,19 @@ PAGES.r = function RPage(root){
 
     <section class="rw" id="rw">
       <div class="rw-pane rw-script">
-        <div class="rw-bar">
-          <span class="rw-title">${t("r.script")}</span>
+        <div class="ed-tabs" id="edTabs" role="tablist" aria-label="${t("r.scripts")}"></div>
+        <div class="rw-bar ed-bar">
+          <span class="rw-actions ed-file-actions">
+            <button class="btn" id="edOpen" type="button" title="${t("r.openTitle")}">${t("r.open")}</button>
+            <button class="btn" id="edSave" type="button" title="${t("r.saveTitle")} (Ctrl+S)">${t("r.save")}</button>
+            <button class="btn" id="edSaveAs" type="button">${t("r.saveAs")}</button>
+            <button class="btn" id="edDown" type="button" title="${t("r.downloadTitle")}">${t("r.download")}</button>
+          </span>
           <span class="rw-actions">
-            <button class="btn" id="edNew" type="button">${t("r.new")}</button>
-            <button class="btn" id="edOpen" type="button">${t("r.open")}</button>
-            <button class="btn" id="edSave" type="button" title="Ctrl+S">${t("r.save")}</button>
-            <span class="rw-sep"></span>
             <button class="btn primary" id="edRun" type="button" title="Ctrl+Enter">${t("r.run")}</button>
             <button class="btn" id="edRunAll" type="button" title="Ctrl+Shift+Enter">${t("r.runAll")}</button>
           </span>
-          <input type="file" id="edFile" accept=".R,.r,.txt,text/plain" hidden>
+          <input type="file" id="edFile" hidden>
         </div>
         <div class="rw-ed" id="ed"></div>
       </div>
@@ -96,12 +129,21 @@ PAGES.r = function RPage(root){
         </div>
         <div class="rw-tab" data-panel="data"><div class="data-head" id="dataHead"></div><div class="data-body" id="dataBody"></div></div>
         <div class="rw-tab" data-panel="files">
-          <div class="rw-subbar">
-            <span class="rw-cwd" id="fileCwd"></span>
-            <span class="rw-actions"><button class="btn" id="fileUp" type="button">${t("r.upload")}</button></span>
+          <div class="rw-subbar fl-bar">
+            <button class="btn" id="flNewDir" type="button">${t("r.fl.newFolder")}</button>
+            <button class="btn" id="flNewFile" type="button" aria-haspopup="menu">${t("r.fl.newFile")} ▾</button>
+            <button class="btn" id="flUpload" type="button">${t("r.upload")}</button>
+            <button class="btn" id="flDelete" type="button">${t("r.delete")}</button>
+            <button class="btn" id="flRename" type="button">${t("r.fl.rename")}</button>
+            <button class="btn" id="flMore" type="button" aria-haspopup="menu">${t("r.fl.more")} ▾</button>
             <input type="file" id="fileIn" multiple hidden>
           </div>
+          <div class="fl-path">
+            <nav class="fl-crumbs" id="flPath" aria-label="${t("r.fl.path")}"></nav>
+            <button class="icon-btn fl-refresh" id="flRefresh" type="button" aria-label="${t("r.fl.refresh")}" title="${t("r.fl.refresh")}">↻</button>
+          </div>
           <div class="files-body" id="filesBody"></div>
+          <p class="fl-foot" id="flFoot"></p>
         </div>
       </div>
     </section>
@@ -204,31 +246,143 @@ PAGES.r = function RPage(root){
   function clearConsole(){ RSession.clearTranscript(); conOut.textContent = ""; }
   $("#conClear", root).addEventListener("click", clearConsole);
 
-  /* ---------- script editor ---------- */
-  const editor = RCodeEditor($("#ed", root), {
-    label: t("r.script"),
-    value: store.get(R_SCRIPT_KEY) ?? t("r.starter"),
-    onChange: (() => { let tm = 0; return v => { clearTimeout(tm); tm = setTimeout(() => store.set(R_SCRIPT_KEY, v), 300); }; })(),
-    onRun: code => { if (RSession.state !== "none") RSession.run(code); },
-    onRunAll: code => { if (RSession.state !== "none" && code.trim()) RSession.run(code); },
-    onSave: saveScript,
-    complete: RSession.complete,
-  });
+  /* ---------- scripts (tabs) ---------- */
   function download(name, blob){
     const a = Object.assign(document.createElement("a"), { href: URL.createObjectURL(blob), download: name });
     document.body.appendChild(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(a.href), 4000);
   }
-  function saveScript(){ download("script.R", new Blob([editor.value], { type: "text/plain" })); }
-  $("#edSave", root).addEventListener("click", saveScript);
-  $("#edNew", root).addEventListener("click", () => { editor.value = ""; store.set(R_SCRIPT_KEY, ""); editor.focus(); });
+  const edHost = $("#ed", root), editors = new Map();      // tab id → its editor (each keeps its own undo history)
+  const persistSoon = (() => { let tm = 0; return () => { clearTimeout(tm); tm = setTimeout(RTabs.save, 300); }; })();
+  function editorFor(tab){
+    if (editors.has(tab.id)) return editors.get(tab.id);
+    const box = document.createElement("div");
+    box.className = "ed-page"; box.hidden = true;
+    edHost.appendChild(box);
+    const ed = RCodeEditor(box, {
+      label: RTabs.title(tab), value: tab.text,
+      onChange: v => { const was = RTabs.dirty(tab); tab.text = v; persistSoon(); if (was !== RTabs.dirty(tab)) paintTabs(); },
+      onRun: code => { if (RSession.state !== "none") RSession.run(code); },
+      onRunAll: code => { if (RSession.state !== "none" && code.trim()) RSession.run(code); },
+      onSave: () => saveTab(tab),
+      complete: RSession.complete,
+    });
+    ed.box = box;
+    editors.set(tab.id, ed);
+    return ed;
+  }
+  const activeEditor = () => editorFor(RTabs.active);
+  function paintTabs(){
+    const cur = RTabs.active;
+    $("#edTabs", root).innerHTML = RTabs.list.map(x => `
+      <span class="ed-tab" role="presentation" data-tab-id="${x.id}">
+        <button class="ed-tab-name" type="button" role="tab" aria-selected="${x.id === cur.id}" title="${esc(x.path ? tilde(x.path) : t("r.notSaved"))}">${esc(RTabs.title(x))}${RTabs.dirty(x) ? '<span class="ed-dirty" aria-label="' + t("r.unsaved") + '">●</span>' : ""}</button>
+        <button class="ed-tab-close" type="button" aria-label="${t("r.closeTab", { name: esc(RTabs.title(x)) })}" data-close="${x.id}">×</button>
+      </span>`).join("") + `<button class="ed-tab-new" type="button" id="edNew" aria-label="${t("r.newScript")}" title="${t("r.newScript")}">+</button>`;
+    for (const x of RTabs.list){ const ed = editorFor(x); ed.box.hidden = x.id !== cur.id; }
+    for (const [id, ed] of editors) if (!RTabs.list.some(x => x.id === id)){ ed.box.remove(); editors.delete(id); }
+    $("#edSave", root).disabled = RSession.state === "none";
+    $("#edSaveAs", root).disabled = RSession.state === "none";
+  }
+  function showScript(id){ RTabs.active = id; paintTabs(); activeEditor().focus(); }
+  function newScript(tab = {}){ const x = RTabs.add(tab); paintTabs(); editorFor(x).focus(); return x; }
+  async function closeTab(id){
+    const tab = RTabs.list.find(x => x.id === id); if (!tab) return;
+    if (RTabs.dirty(tab)){
+      const r = await rDialog({ title: t("r.closeUnsavedTitle", { name: RTabs.title(tab) }), message: esc(t("r.closeUnsaved")),
+        buttons: [{ id: "cancel", label: t("r.cancel") }, { id: "discard", label: t("r.dontSave"), danger: true }, { id: "save", label: t("r.save"), primary: true }] });
+      if (!r || r.button === "cancel") return;
+      if (r.button === "save" && !(await saveTab(tab))) return;
+    }
+    RTabs.remove(id); paintTabs(); activeEditor().focus();
+  }
+  $("#edTabs", root).addEventListener("click", e => {
+    const c = e.target.closest("[data-close]");
+    if (c){ closeTab(+c.dataset.close); return; }
+    if (e.target.closest("#edNew")){ newScript(); return; }
+    const tab = e.target.closest("[data-tab-id]");
+    if (tab) showScript(+tab.dataset.tabId);
+  });
+  $("#edTabs", root).addEventListener("auxclick", e => { const tab = e.target.closest("[data-tab-id]"); if (e.button === 1 && tab){ e.preventDefault(); closeTab(+tab.dataset.tabId); } });
+
+  /* A path typed by the user: relative to the folder shown in Files, "~" for home, ".." allowed. */
+  const tilde = p => p === RSession.home ? "~" : p.startsWith(RSession.home + "/") ? "~" + p.slice(RSession.home.length) : p;
+  function resolvePath(input, base = RSession.dir){
+    let p = input.trim().replace(/\\/g, "/");
+    if (p === "~" || p.startsWith("~/")) p = RSession.home + p.slice(1);
+    else if (!p.startsWith("/")) p = RSession.join(base, p);
+    const parts = [];
+    for (const seg of p.split("/")){ if (!seg || seg === ".") continue; if (seg === "..") parts.pop(); else parts.push(seg); }
+    return "/" + parts.join("/");
+  }
+  const badName = v => !v ? t("r.fl.needName") : /[\u0000]/.test(v) ? t("r.fl.badName") : "";
+  const needR = () => RSession.state === "ready" ? false : (rAlert(t("r.fl.waitTitle"), t("r.fl.wait")), true);
+
+  /* Save a tab to its file (asking where, the first time or with "as"). Resolves to true when saved. */
+  async function saveTab(tab, as = false){
+    if (needR()) return false;
+    let path = tab.path;
+    if (as || !path){
+      const start = tab.path ? tilde(tab.path) : tilde(RSession.join(RSession.dir, (tab.name || t("r.untitled", { n: tab.n })).replace(/\.R$/i, "") + ".R"));
+      const r = await rDialog({ title: t("r.saveAsTitle"), message: esc(t("r.saveAsHint")), value: start,
+        buttons: [{ id: "cancel", label: t("r.cancel") }, { id: "ok", label: t("r.save"), primary: true }],
+        validate: async v => badName(v) || (await RSession.isDir(resolvePath(v)) ? t("r.fl.isFolder") : "") });
+      if (!r || r.button !== "ok") return false;
+      path = resolvePath(r.value);
+      if (path !== tab.path && await RSession.exists(path)){
+        const c = await rDialog({ title: t("r.fl.replaceTitle"), message: esc(t("r.fl.replace", { name: RSession.baseName(path) })),
+          buttons: [{ id: "cancel", label: t("r.cancel") }, { id: "ok", label: t("r.fl.replaceBtn"), primary: true, danger: true }] });
+        if (!c || c.button !== "ok") return false;
+      }
+      if (!(await RSession.isDir(RSession.dirName(path)))){ await rAlert(t("r.fl.errorTitle"), t("r.fl.noFolder", { path: tilde(RSession.dirName(path)) })); return false; }
+    }
+    const text = editorFor(tab).value;
+    const err = await RSession.writeFile(path, new TextEncoder().encode(text));
+    if (err){ await rAlert(t("r.fl.errorTitle"), err); return false; }
+    // another tab showing the same file now shows the saved text
+    for (const x of RTabs.list) if (x !== tab && x.path === path){ x.path = null; x.saved = ""; }
+    Object.assign(tab, { path, name: null, text, saved: text });
+    RTabs.save(); paintTabs();
+    return true;
+  }
+  $("#edSave", root).addEventListener("click", () => saveTab(RTabs.active));
+  // Ctrl+S anywhere on the page saves the script shown (the editor handles it itself when it has the focus)
+  const onSaveKey = e => {
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "s" && !e.defaultPrevented && !$(".r-dialog-back")){
+      e.preventDefault(); saveTab(RTabs.active);
+    }
+  };
+  document.addEventListener("keydown", onSaveKey);
+  $("#edSaveAs", root).addEventListener("click", () => saveTab(RTabs.active, true));
+  $("#edDown", root).addEventListener("click", () => {
+    const x = RTabs.active, name = x.path ? RSession.baseName(x.path) : RTabs.title(x).replace(/\.R$/i, "") + ".R";
+    download(name, new Blob([activeEditor().value], { type: "text/plain" }));
+  });
   $("#edOpen", root).addEventListener("click", () => $("#edFile", root).click());
   $("#edFile", root).addEventListener("change", async e => {
-    const f = e.target.files[0]; if (!f) return;
-    editor.value = await f.text(); store.set(R_SCRIPT_KEY, editor.value); e.target.value = "";
+    const f = e.target.files[0]; e.target.value = ""; if (!f) return;
+    const text = await f.text();
+    newScript({ name: f.name, text, saved: "" });
   });
-  $("#edRun", root).addEventListener("click", () => { editor.runSelection(); editor.focus(); });
-  $("#edRunAll", root).addEventListener("click", () => { if (editor.value.trim() && RSession.state !== "none") RSession.run(editor.value); });
+  $("#edRun", root).addEventListener("click", () => { activeEditor().runSelection(); activeEditor().focus(); });
+  $("#edRunAll", root).addEventListener("click", () => { const v = activeEditor().value; if (v.trim() && RSession.state !== "none") RSession.run(v); });
+
+  /* Open a file of the session in a script tab (or show its tab if it is open already). */
+  async function openFile(path){
+    const open = RTabs.list.find(x => x.path === path);
+    if (open){ showScript(open.id); return; }
+    const bytes = await RSession.readFile(path); if (!bytes) return;
+    let text;
+    try { text = new TextDecoder("utf-8", { fatal: true }).decode(bytes); }
+    catch (e){ await rAlert(t("r.fl.errorTitle"), t("r.fl.notText", { name: RSession.baseName(path) })); return; }
+    const cur = RTabs.active;
+    if (!cur.path && !cur.text.trim() && RTabs.list.length === 1){       // a single empty tab: use it
+      Object.assign(cur, { path, name: null, text, saved: text });
+      editorFor(cur).value = text; RTabs.save(); paintTabs(); activeEditor().focus();
+      return;
+    }
+    newScript({ path, text, saved: text });
+  }
 
   /* ---------- tabs ---------- */
   function showTab(k){
@@ -236,6 +390,7 @@ PAGES.r = function RPage(root){
     $$(".rw-tabs [data-tab]", root).forEach(b => b.setAttribute("aria-selected", b.dataset.tab === k));
     $$(".rw-tab", root).forEach(p => { p.hidden = p.dataset.panel !== k; });
     if (k === "plots") paintPlot();
+    if (k === "files" && RSession.state === "ready") RSession.refreshFiles();
   }
   $(".rw-tabs", root).addEventListener("click", e => { const b = e.target.closest("[data-tab]"); if (b) showTab(b.dataset.tab); });
 
@@ -328,31 +483,222 @@ PAGES.r = function RPage(root){
 
   /* ---------- Files ---------- */
   const fmtSize = n => n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`;
+  const fmtDate = ms => { try { return new Intl.DateTimeFormat(t("htmlLang"), { dateStyle: "short", timeStyle: "short" }).format(new Date(ms)); } catch (e){ return ""; } };
+  const ICON_DIR = `<svg class="fl-icon dir" viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 4A1.5 1.5 0 0 1 3 2.5h3l1.5 1.5H13A1.5 1.5 0 0 1 14.5 5.5v6.5A1.5 1.5 0 0 1 13 13.5H3A1.5 1.5 0 0 1 1.5 12z"/></svg>`;
+  const ICON_FILE = `<svg class="fl-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 1.5h5L12.5 5v8.5a1 1 0 0 1-1 1h-7.5a1 1 0 0 1-1-1v-11a1 1 0 0 1 1-1z M9 1.5V5h3.5"/></svg>`;
+  const TEXT_EXT = /\.(r|rmd|qmd|txt|csv|tsv|md|json|log|html?|css|js|sh|ya?ml|xml|tex|rd|sql|py)$/i;
+  const IMAGE_EXT = /\.(png|jpe?g|gif|svg|webp|bmp)$/i;
+  if (!ui.sel) Object.assign(ui, { sel: new Set(), sort: { key: "name", dir: 1 } });
+  const fullPath = name => RSession.join(RSession.dir, name);
+  const selected = () => RSession.files.filter(f => ui.sel.has(f.name));
+
   function paintFiles(){
-    $("#fileCwd", root).textContent = RSession.cwd; $("#conCwd", root).textContent = RSession.cwd;
-    const el = $("#filesBody", root), files = RSession.files;
-    if (!files.length){ el.innerHTML = `<p class="rw-empty">${t("r.noFiles")}</p>`; return; }
-    el.innerHTML = `<table class="r-table files-table"><tbody>${files.map(f => `
-      <tr><td class="f-name">${f.dir ? "📁 " : ""}${esc(f.name)}</td><td class="f-size">${f.dir ? "" : fmtSize(f.size)}</td>
-      <td class="f-act">${f.dir ? "" : `${/\.r$/i.test(f.name) ? `<button class="link-btn" type="button" data-open="${esc(f.name)}">${t("r.openScript")}</button>` : ""}
-        <button class="link-btn" type="button" data-down="${esc(f.name)}">${t("r.download")}</button>`}
-        <button class="link-btn danger" type="button" data-del="${esc(f.name)}">${t("r.delete")}</button></td></tr>`).join("")}</tbody></table>`;
+    $("#conCwd", root).textContent = tilde(RSession.cwd);
+    const dir = RSession.dir, home = RSession.home;
+    // where we are: Home › folder › folder (or the full path outside the home folder)
+    const crumbs = [];
+    if (dir === home || dir.startsWith(home + "/")){
+      crumbs.push([home, t("r.fl.home")]);
+      let p = home; for (const seg of dir.slice(home.length).split("/").filter(Boolean)){ p += "/" + seg; crumbs.push([p, seg]); }
+    } else {
+      crumbs.push(["/", "/"]);
+      let p = ""; for (const seg of dir.split("/").filter(Boolean)){ p += "/" + seg; crumbs.push([p, seg]); }
+    }
+    $("#flPath", root).innerHTML = crumbs.map(([p, label], i) => i === crumbs.length - 1
+      ? `<span class="fl-crumb" aria-current="location">${esc(label)}</span>`
+      : `<button class="fl-crumb link-btn" type="button" data-go="${esc(p)}">${esc(label)}</button><span class="fl-sep" aria-hidden="true">›</span>`).join("")
+      + (RSession.cwd === dir ? `<span class="fl-wd" title="${t("r.fl.isWd")}">${t("r.fl.wd")}</span>` : "");
+
+    for (const n of [...ui.sel]) if (!RSession.files.some(f => f.name === n)) ui.sel.delete(n);
+    const { key, dir: order } = ui.sort;
+    const files = [...RSession.files].sort((a, b) => (b.dir - a.dir) || order * (key === "name" ? a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" }) : (a[key] - b[key]) || a.name.localeCompare(b.name)));
+    const head = (k, label) => `<th class="fl-h-${k}" aria-sort="${key === k ? (order > 0 ? "ascending" : "descending") : "none"}"><button type="button" class="fl-sort" data-sort="${k}">${label}${key === k ? (order > 0 ? " ▲" : " ▼") : ""}</button></th>`;
+    const up = dir !== "/" && dir !== home ? `<tr class="fl-up"><td></td><td colspan="3"><button class="fl-name link-btn" type="button" data-go="${esc(RSession.dirName(dir))}">${ICON_DIR}..</button></td></tr>` : "";
+    const all = files.length && files.every(f => ui.sel.has(f.name));
+    $("#filesBody", root).innerHTML = `<table class="r-table files-table">
+      <thead><tr><th class="fl-check"><input type="checkbox" id="flAll" aria-label="${t("r.fl.selectAll")}"${all ? " checked" : ""}${files.length ? "" : " disabled"}></th>${head("name", t("r.name"))}${head("size", t("r.fl.size"))}${head("mtime", t("r.fl.modified"))}</tr></thead>
+      <tbody>${up}${files.map(f => `
+        <tr${ui.sel.has(f.name) ? ' class="sel"' : ""}>
+          <td class="fl-check"><input type="checkbox" data-sel="${esc(f.name)}" aria-label="${t("r.fl.select", { name: esc(f.name) })}"${ui.sel.has(f.name) ? " checked" : ""}></td>
+          <td class="f-name"><button class="fl-name link-btn" type="button" data-${f.dir ? "go" : "open"}="${esc(f.name)}">${f.dir ? ICON_DIR : ICON_FILE}${esc(f.name)}</button>${/\.(csv|tsv)$/i.test(f.name) ? ` <button class="link-btn fl-import" type="button" data-import="${esc(f.name)}">${t("r.fl.import")}</button>` : ""}</td>
+          <td class="f-size">${f.dir ? "" : fmtSize(f.size)}</td>
+          <td class="f-date">${fmtDate(f.mtime)}</td>
+        </tr>`).join("")}</tbody></table>
+      ${files.length ? "" : `<p class="rw-empty">${t("r.noFiles")}</p>`}`;
+    const n = ui.sel.size;
+    $("#flDelete", root).disabled = !n; $("#flRename", root).disabled = n !== 1;
+    $("#flFoot", root).textContent = RSession.state !== "ready" ? "" : RSession.persistent ? t("r.fl.kept") : t("r.fl.notKept");
+    ["flNewDir", "flNewFile", "flUpload", "flMore", "flRefresh"].forEach(id => { $("#" + id, root).disabled = RSession.state !== "ready"; });
   }
+
+  /* After a rename, move or delete, open script tabs follow their files. */
+  function filesMoved(from, to){
+    for (const x of RTabs.list){
+      if (!x.path) continue;
+      if (x.path === from || x.path.startsWith(from + "/")){
+        if (to) x.path = to + x.path.slice(from.length);
+        else { x.name = RSession.baseName(x.path); x.path = null; x.saved = ""; }
+      }
+    }
+    RTabs.save(); paintTabs();
+  }
+  const fail = err => err ? rAlert(t("r.fl.errorTitle"), err) : null;
+
+  async function newFolder(){
+    const r = await rDialog({ title: t("r.fl.newFolder"), value: "", validate: async v => badName(v) || (await RSession.exists(resolvePath(v)) ? t("r.fl.exists") : "") });
+    if (r && r.button === "ok") fail(await RSession.mkdir(resolvePath(r.value)));
+  }
+  async function newFile(kind){
+    const r = await rDialog({ title: kind === "r" ? t("r.fl.newR") : t("r.fl.newText"), value: kind === "r" ? "script.R" : "notes.txt",
+      validate: async v => badName(v) || (await RSession.exists(resolvePath(v)) ? t("r.fl.exists") : "") });
+    if (!r || r.button !== "ok") return;
+    const path = resolvePath(r.value), err = await RSession.writeFile(path, new Uint8Array(0));
+    if (err) return fail(err);
+    openFile(path);
+  }
+  async function renameSel(){
+    const [f] = selected(); if (!f) return;
+    const from = fullPath(f.name);
+    const r = await rDialog({ title: t("r.fl.renameTitle", { name: f.name }), value: f.name,
+      validate: async v => badName(v) || (v.includes("/") ? t("r.fl.badName") : v !== f.name && await RSession.exists(fullPath(v)) ? t("r.fl.exists") : "") });
+    if (!r || r.button !== "ok" || r.value === f.name) return;
+    const to = fullPath(r.value), err = await RSession.rename(from, to);
+    if (err) return fail(err);
+    ui.sel.clear(); ui.sel.add(r.value); filesMoved(from, to); paintFiles();
+  }
+  async function copySel(){
+    const [f] = selected(); if (!f) return;
+    const dot = f.dir ? -1 : f.name.lastIndexOf(".");
+    const suggestion = dot > 0 ? `${f.name.slice(0, dot)} - ${t("r.fl.copySuffix")}${f.name.slice(dot)}` : `${f.name} - ${t("r.fl.copySuffix")}`;
+    const r = await rDialog({ title: t("r.fl.copyTitle", { name: f.name }), message: esc(t("r.fl.pathHint")), value: suggestion,
+      validate: async v => badName(v) || (await RSession.exists(resolvePath(v)) ? t("r.fl.exists") : "") });
+    if (r && r.button === "ok") fail(await RSession.copy(fullPath(f.name), resolvePath(r.value)));
+  }
+  async function moveSel(){
+    const list = selected(); if (!list.length) return;
+    const r = await rDialog({ title: t("r.fl.moveTitle", { n: list.length }), message: esc(t("r.fl.moveHint")), value: tilde(RSession.dir) + "/",
+      validate: async v => badName(v) || (!(await RSession.isDir(resolvePath(v))) ? t("r.fl.notFolder") : "") });
+    if (!r || r.button !== "ok") return;
+    const to = resolvePath(r.value);
+    if (to === RSession.dir) return;
+    const err = await RSession.move(list.map(f => fullPath(f.name)), to);
+    for (const f of list) if (!(await RSession.exists(fullPath(f.name)))) filesMoved(fullPath(f.name), RSession.join(to, f.name));
+    ui.sel.clear(); paintFiles(); fail(err);
+  }
+  async function deleteSel(){
+    const list = selected(); if (!list.length) return;
+    const names = list.map(f => `<li>${f.dir ? ICON_DIR : ICON_FILE}${esc(f.name)}</li>`).join("");
+    const r = await rDialog({ title: t("r.fl.deleteTitle", { n: list.length }), message: `<ul class="r-dialog-list">${names}</ul><p>${esc(t("r.fl.deleteWarn"))}</p>`,
+      buttons: [{ id: "cancel", label: t("r.cancel") }, { id: "ok", label: t("r.delete"), primary: true, danger: true }] });
+    if (!r || r.button !== "ok") return;
+    const err = await RSession.remove(list.map(f => fullPath(f.name)));
+    list.forEach(f => filesMoved(fullPath(f.name), null));
+    ui.sel.clear(); paintFiles(); fail(err);
+  }
+  /* Download: one file as it is; a folder or several files as a .zip. */
+  async function downloadSel(){
+    const list = selected(); if (!list.length) return;
+    if (list.length === 1 && !list[0].dir){
+      const bytes = await RSession.readFile(fullPath(list[0].name)); if (bytes) download(list[0].name, new Blob([bytes]));
+      return;
+    }
+    const entries = [];
+    for (const f of list){
+      if (!f.dir){ entries.push({ name: f.name, bytes: await RSession.readFile(fullPath(f.name)), mtime: new Date(f.mtime) }); continue; }
+      for (const rel of await RSession.tree(fullPath(f.name))) entries.push({ name: f.name + "/" + rel, bytes: await RSession.readFile(RSession.join(fullPath(f.name), rel)) });
+    }
+    download((list.length === 1 ? list[0].name : RSession.baseName(RSession.dir) || "files") + ".zip", makeZip(entries));
+  }
+  async function upload(fileList){
+    if (needR() || !fileList.length) return;
+    const clash = [];
+    for (const f of fileList) if (RSession.files.some(x => x.name === f.name)) clash.push(f.name);
+    if (clash.length){
+      const r = await rDialog({ title: t("r.fl.replaceTitle"), message: `<ul class="r-dialog-list">${clash.map(n => `<li>${esc(n)}</li>`).join("")}</ul><p>${esc(t("r.fl.replaceMany"))}</p>`,
+        buttons: [{ id: "cancel", label: t("r.cancel") }, { id: "ok", label: t("r.fl.replaceBtn"), primary: true, danger: true }] });
+      if (!r || r.button !== "ok") return;
+    }
+    for (const f of fileList){
+      const err = await RSession.writeFile(fullPath(f.name), new Uint8Array(await f.arrayBuffer()));
+      if (err) return fail(err);
+      const open = RTabs.list.find(x => x.path === fullPath(f.name));       // an open script was replaced: reload it if unchanged
+      if (open && !RTabs.dirty(open)){ const text = await f.text(); Object.assign(open, { text, saved: text }); editorFor(open).value = text; }
+    }
+    RTabs.save(); paintTabs();
+  }
+  function previewImage(name, bytes){
+    const type = /\.svg$/i.test(name) ? "image/svg+xml" : "image/" + name.split(".").pop().toLowerCase().replace("jpg", "jpeg");
+    const url = URL.createObjectURL(new Blob([bytes], { type }));
+    const box = document.createElement("div");
+    box.className = "r-zoom";
+    box.innerHTML = `<img alt="${esc(name)}" src="${url}"><button class="btn" type="button">${t("r.close")}</button>`;
+    const close = () => { box.remove(); URL.revokeObjectURL(url); removeEventListener("keydown", onKey); };
+    const onKey = e => { if (e.key === "Escape") close(); };
+    box.addEventListener("click", close); addEventListener("keydown", onKey);
+    document.body.appendChild(box);
+  }
+  const rName = n => /^[A-Za-z.][A-Za-z0-9._]*$/.test(n) && !/^\.\d/.test(n) ? n : "data";
+
   $("#filesBody", root).addEventListener("click", async e => {
-    const b = e.target.closest("button"); if (!b) return;
-    if (b.dataset.down){ const bytes = await RSession.readFile(b.dataset.down); if (bytes) download(b.dataset.down, new Blob([bytes])); }
-    if (b.dataset.open){ const bytes = await RSession.readFile(b.dataset.open); if (bytes){ editor.value = new TextDecoder().decode(bytes); store.set(R_SCRIPT_KEY, editor.value); } }
-    if (b.dataset.del){
-      if (b.dataset.armed){ RSession.removeFile(b.dataset.del); return; }
-      b.dataset.armed = "1"; b.textContent = t("r.confirmDelete");
-      setTimeout(() => { if (b.isConnected){ delete b.dataset.armed; b.textContent = t("r.delete"); } }, 3000);
+    const sortBtn = e.target.closest("[data-sort]");
+    if (sortBtn){ const k = sortBtn.dataset.sort; ui.sort = { key: k, dir: ui.sort.key === k ? -ui.sort.dir : 1 }; paintFiles(); return; }
+    const go = e.target.closest("[data-go]");
+    if (go){ const d = go.dataset.go; ui.sel.clear(); await RSession.setDir(d.startsWith("/") ? d : fullPath(d)); return; }
+    const imp = e.target.closest("[data-import]");
+    if (imp){
+      const name = imp.dataset.import, v = rName(name.replace(/\.(csv|tsv)$/i, "").replace(/[^A-Za-z0-9._]/g, "_"));
+      const path = tilde(fullPath(name)), fn = /\.tsv$/i.test(name) ? "read.delim" : "read.csv";
+      RSession.run(`${v} <- ${fn}(${JSON.stringify(path)})\nView(${v})`);
+      return;
+    }
+    const open = e.target.closest("[data-open]");
+    if (open){
+      const name = open.dataset.open, path = fullPath(name), f = RSession.files.find(x => x.name === name);
+      if (IMAGE_EXT.test(name)){ const bytes = await RSession.readFile(path); if (bytes) previewImage(name, bytes); }
+      else if (TEXT_EXT.test(name) || (f && f.size < 2e6 && !/\.(rds|rdata|rda|zip|gz|xlsx?|pdf)$/i.test(name))) openFile(path);
+      else { const bytes = await RSession.readFile(path); if (bytes) download(name, new Blob([bytes])); }
     }
   });
-  $("#fileUp", root).addEventListener("click", () => $("#fileIn", root).click());
-  $("#fileIn", root).addEventListener("change", async e => {
-    for (const f of e.target.files) await RSession.writeFile(f.name, await f.arrayBuffer());
-    e.target.value = "";
+  $("#filesBody", root).addEventListener("change", e => {
+    if (e.target.id === "flAll"){ ui.sel = new Set(e.target.checked ? RSession.files.map(f => f.name) : []); paintFiles(); return; }
+    const n = e.target.dataset.sel; if (n == null) return;
+    e.target.checked ? ui.sel.add(n) : ui.sel.delete(n);
+    paintFiles();
   });
+  $("#flPath", root).addEventListener("click", e => { const go = e.target.closest("[data-go]"); if (go){ ui.sel.clear(); RSession.setDir(go.dataset.go); } });
+  $("#flNewDir", root).addEventListener("click", newFolder);
+  $("#flNewFile", root).addEventListener("click", async e => {
+    const id = await rMenu(e.currentTarget, [{ id: "r", label: t("r.fl.newR") }, { id: "txt", label: t("r.fl.newText") }]);
+    if (id) newFile(id);
+  });
+  $("#flUpload", root).addEventListener("click", () => $("#fileIn", root).click());
+  $("#fileIn", root).addEventListener("change", async e => { const list = [...e.target.files]; e.target.value = ""; await upload(list); });
+  $("#flDelete", root).addEventListener("click", deleteSel);
+  $("#flRename", root).addEventListener("click", renameSel);
+  $("#flRefresh", root).addEventListener("click", () => RSession.refreshFiles());
+  $("#flMore", root).addEventListener("click", async e => {
+    const n = ui.sel.size;
+    const id = await rMenu(e.currentTarget, [
+      { id: "copy", label: t("r.fl.copy"), disabled: n !== 1 },
+      { id: "move", label: t("r.fl.move"), disabled: !n },
+      { id: "download", label: t("r.fl.download"), disabled: !n },
+      "-",
+      { id: "setwd", label: t("r.fl.setWd"), disabled: RSession.cwd === RSession.dir },
+      { id: "gowd", label: t("r.fl.goWd"), disabled: RSession.cwd === RSession.dir },
+      { id: "home", label: t("r.fl.goHome"), disabled: RSession.dir === RSession.home },
+    ]);
+    if (id === "copy") copySel();
+    else if (id === "move") moveSel();
+    else if (id === "download") downloadSel();
+    else if (id === "setwd") RSession.run(`setwd(${JSON.stringify(tilde(RSession.dir))})`);
+    else if (id === "gowd"){ ui.sel.clear(); RSession.setDir(RSession.cwd); }
+    else if (id === "home"){ ui.sel.clear(); RSession.setDir(RSession.home); }
+  });
+  // drop files from the computer onto the Files tab to upload them
+  const flPanel = $('[data-panel="files"]', root);
+  flPanel.addEventListener("dragover", e => { if ([...e.dataTransfer.types].includes("Files")){ e.preventDefault(); flPanel.classList.add("fl-drop"); } });
+  flPanel.addEventListener("dragleave", e => { if (!flPanel.contains(e.relatedTarget)) flPanel.classList.remove("fl-drop"); });
+  flPanel.addEventListener("drop", e => { e.preventDefault(); flPanel.classList.remove("fl-drop"); upload([...e.dataTransfer.files]); });
 
   /* ---------- restart ---------- */
   const restartBtn = $("#rRestart", root);
@@ -370,7 +716,7 @@ PAGES.r = function RPage(root){
   /* ---------- session events ---------- */
   const off = RSession.on((type, data) => {
     if (type === "out"){ const stick = nearBottom(); conOut.appendChild(lineEl(data)); if (conOut.childElementCount > 4000) conOut.firstChild.remove(); if (stick || data.kind === "echo") conOut.scrollTop = conOut.scrollHeight; }
-    else if (type === "state" || type === "prompt"){ paintStatus(); if (type === "state" && RSession.state === "ready") runInbox(); }
+    else if (type === "state" || type === "prompt"){ paintStatus(); if (type === "state"){ paintFiles(); paintTabs(); if (RSession.state === "ready") runInbox(); } }
     else if (type === "plot"){ if (data && data.fresh) showTab("plots"); else if (ui.tab === "plots") paintPlot(); }
     else if (type === "env") paintEnv();
     else if (type === "files") paintFiles();
@@ -393,9 +739,9 @@ PAGES.r = function RPage(root){
   }
   PAGES.r.runInbox = runInbox;
 
-  paintConsole(); paintStatus(); paintEnv(); paintHelp(); paintView(); paintFiles(); showTab(ui.tab);
+  paintTabs(); paintConsole(); paintStatus(); paintEnv(); paintHelp(); paintView(); paintFiles(); showTab(ui.tab);
   RSession.start().then(ok => { if (ok) runInbox(); });
   if (!rInbox) conIn.focus({ preventScroll: true });
 
-  return () => { off(); plotRO.disconnect(); conRO.disconnect(); Completion.close(); };
+  return () => { off(); plotRO.disconnect(); conRO.disconnect(); Completion.close(); document.removeEventListener("keydown", onSaveKey); };
 };
