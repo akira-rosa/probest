@@ -905,6 +905,7 @@ I18N.en = {
   "r.pick.identify": "Click near a point to label it, then press Finish (or Esc).",
   "r.pick.locator": "Click on the plot to mark points, then press Finish (or Esc).",
   "r.pick.count": "Chosen: {n}.",
+  "r.pick.nested": "After that the command runs again from its start.",
   "r.pick.far": "No point near there: click closer to a point.",
   "r.pick.again": "That point is already labelled.",
   "r.pick.last": "This is the plot waiting for clicks.",

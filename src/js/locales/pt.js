@@ -905,6 +905,7 @@ I18N.pt = {
   "r.pick.identify": "Clique perto de um ponto para rotulá-lo e depois em Concluir (ou Esc).",
   "r.pick.locator": "Clique no gráfico para marcar pontos e depois em Concluir (ou Esc).",
   "r.pick.count": "Escolhidos: {n}.",
+  "r.pick.nested": "Depois disso o comando roda de novo desde o início.",
   "r.pick.far": "Nenhum ponto ali: clique mais perto de um ponto.",
   "r.pick.again": "Esse ponto já está rotulado.",
   "r.pick.last": "Este é o gráfico que espera os cliques.",

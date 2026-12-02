@@ -467,7 +467,7 @@ PAGES.r = function RPage(root){
     $("#plArea", root).classList.toggle("pl-picking", !!p);
     if (!p) return;
     const base = t(p.type === "locator" ? "r.pick.locator" : "r.pick.identify");
-    $("#plPickMsg", root).textContent = pickNote || (p.count ? `${base} ${t("r.pick.count", { n: p.count })}` : base);
+    $("#plPickMsg", root).textContent = pickNote || (p.count ? `${base} ${t("r.pick.count", { n: p.count })}` : p.nested ? `${base} ${t("r.pick.nested")}` : base);
   }
   function notePick(key){
     pickNote = key ? t(key) : ""; paintPick();

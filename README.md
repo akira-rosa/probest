@@ -130,11 +130,19 @@ an empty session (the files stay). `readline()` and `menu()` can't wait for inpu
 web server's cross-origin isolation), so they stop with a message saying to put the value in the
 script.
 
-`identify()` and `locator()` work, although R can't wait for clicks either: the first call quietly
-ends the command and the app holds the code after it, the Plots tab says to click (labels are drawn
-as R draws them), and **Finish** or Esc runs the command again, with the call returning the points
-chosen this time, then the rest of the code. What the command printed before the call isn't shown a
-second time. Stop drops the clicks and the code that was waiting.
+`identify()` and `locator()` work, although R can't wait for clicks either. They go in rounds: the
+call tells the app what it needs and ends the command; the Plots tab asks for the clicks, and each
+one is handled in R as R does it (nearest point within the tolerance, label on the side clicked);
+**Finish** or Esc runs the command again from its start, where the call now returns the points
+chosen, and then the code that was waiting. To make that second run a faithful repeat, the random
+number generator is put back as it was when the command started, and lines the command already
+printed are not shown twice (only lines identical to the first run's are left out). Code before the
+call *in the same command* does run twice, which matters inside a function or `source()` if it
+writes files or takes long: the bar on the plot says so in that case. The versions replace the ones
+inside the graphics package, so `graphics::identify()`, packages and `identify()` for dendrograms
+use them too. Stop drops the clicks and the code that was waiting, without restarting R.
+`node tests/r-identify.js` checks all this in the built app by clicking on plots (it needs
+Playwright: `npm install --no-save playwright`).
 
 How it works: `build.js` packs the webR files from `vendor/webr/` (see its
 [README](vendor/webr/README.md)) into one gzip'd, base64 block at the end of the page.
