@@ -44,10 +44,11 @@ const RSession = (() => {
     error: "",
     prompt: "> ",
     waiting: false,            // R is at a prompt, waiting for a line
-    queue: [],                 // lines waiting to be sent to R (or { line, orig, silent, reset } when the app resends a command)
-    current: [],               // the lines of the command R is running (since the last "> " prompt)
-    mute: false,               // that command is being run again: don't show its printed output a second time
-    pick: null,                // identify()/locator() waiting for clicks on the plot: { type, lines, on, count }
+    queue: [],                 // lines waiting to be sent to R
+    cmd: { lines: [], out: [] },   // the command R is running: its lines (since the "> " prompt) and what it printed
+    pick: null,                // identify()/locator() waiting for clicks on the plot: { type, nested, on, count }
+    again: null,               // that command is being run again with the clicks (see "clicks on the plot")
+    held: 0,                   // helpers running in R between two console lines
     transcript: [],            // console output kept between page visits
     history: [],               // lines typed in the console
     plots: [],                 // [{ image: <canvas> }], one per plot page
@@ -211,7 +212,7 @@ const imp=self.importScripts;self.importScripts=(...u)=>imp(...u.map(map));
         // sizes measured while R was starting
         if (S.plotSize[0]) await webR.evalRVoid(`assign(".size", c(${S.plotSize[0]}, ${S.plotSize[1]}), envir = as.environment("probest:tools"))`);
         if (S.width) await webR.evalRVoid(`options(width = ${S.width})`);
-        S.waiting = false; S.queue.length = 0;
+        S.waiting = false; S.queue.length = 0; S.again = null; S.pick = null; S.held = 0; S.cmd = { lines: [], out: [] };
         readLoop(webR);
         setState("ready");
         return true;
@@ -437,44 +438,67 @@ local({
   assign("menu", function(choices, graphics = FALSE, title = NULL) stop("menu() can't wait for a choice in this app: ",
     "put the choice in the script instead, e.g. option <- 2", call. = FALSE), envir = tools_env)
 
-  # identify() and locator() can't stop R and wait for clicks either. Instead the first call notes what
-  # it needs and quietly ends the command; the app lets you click on the plot (each click is sent to
-  # .pick_click, which labels the point as R would), and then runs the command again: this time the call
-  # returns the points chosen. A command with several such calls goes round once per call.
+  # identify() and locator(). R can't stop here and wait for clicks on the plot (a page opened from a
+  # file has no way to block R), so they work in rounds:
+  #   1. the call notes what it needs, tells the app (a message, as View() does) and ends the command;
+  #   2. the app lets you click on the plot; each click goes to .pick_click, which does what R does
+  #      (nearest point within the tolerance, label on the side you clicked);
+  #   3. on Finish the app runs the command again from its start. The random number generator is put
+  #      back as it was at that start, so the command repeats itself exactly, and this time the call
+  #      returns the points chosen. A command with several such calls takes one round per call.
+  # The versions here replace the ones in the graphics package itself, so code in packages and
+  # methods built on locator() (identify() for dendrograms, for one) get them too.
   pick <- new.env()
   pick$job <- NULL; pick$done <- list(); pick$answers <- list(); pick$page <- 0L
   setHook("before.plot.new", function() pick$page <- pick$page + 1L)
   setHook("before.grid.newpage", function() pick$page <- pick$page + 1L)
+  # the random number generator's state when a command starts: noted when the one before it ends
+  pick_mark <- function(...) { pick$seed <- list(get0(".Random.seed", globalenv(), inherits = FALSE)); TRUE }
+  pick_mark()
+  addTaskCallback(pick_mark, name = "probest:pick")
+  options(error = function() pick_mark())
   pick_answer <- function() {
     if (!length(pick$answers)) return(NULL)
     a <- pick$answers[[1L]]; pick$answers <- pick$answers[-1L]
-    # the app hides what the command printed again up to here (it is already in the console)
-    if (!length(pick$answers)) cat("%%probest:resume%%\n")
     # the command drew the plot again: put the labels back on it
     if (a$page != pick$page) for (d in a$draws) do.call(d[[1L]], d[-1L])
     a
   }
   pick_start <- function(job) {
-    if (dev.cur() == 1L) stop("plot.new has not been called yet", call. = FALSE)
+    if (grDevices::dev.cur() == 1L) stop("plot.new has not been called yet", call. = FALSE)
     job$page <- pick$page; job$draws <- list()
     pick$job <- job
-    cat("%%probest:pick%%", job$type, "\n", sep = "")
+    f <- tempfile(); writeLines("", f)
+    file.show(f, title = paste0("probest:pick:", job$type, if (job$nested) ":nested"), delete.file = TRUE)
     invokeRestart("abort")
   }
-  assign("identify", function(x, y = NULL, labels = seq_along(x), pos = FALSE, n = length(x), plot = TRUE,
-                              atpen = FALSE, offset = 0.5, tolerance = 0.25, order = FALSE, ...) {
+  identify_default <- function(x, y = NULL, labels = seq_along(x), pos = FALSE, n = length(x), plot = TRUE,
+                               atpen = FALSE, offset = 0.5, tolerance = 0.25, order = FALSE, ...) {
     a <- pick_answer(); if (!is.null(a)) return(a$value)
-    xy <- xy.coords(x, y, setLab = FALSE)
+    xy <- grDevices::xy.coords(x, y, setLab = FALSE)
     if (n <= 0 || !length(xy$x)) return(integer())
-    pick_start(list(type = "identify", x = xy$x, y = xy$y, labels = rep_len(as.character(labels), length(xy$x)),
+    pick_start(list(type = "identify", nested = sys.nframe() > 2L, x = xy$x, y = xy$y,
+                    labels = rep_len(as.character(labels), length(xy$x)),
                     pos = pos, n = min(n, length(xy$x)), plot = plot, atpen = atpen, offset = offset,
                     tolerance = tolerance, order = order, dots = list(...), chosen = integer(), where = integer()))
-  }, envir = tools_env)
-  assign("locator", function(n = 512, type = "n", ...) {
+  }
+  locator <- function(n = 512, type = "n", ...) {
     a <- pick_answer(); if (!is.null(a)) return(a$value)
     if (n <= 0) return(NULL)
-    pick_start(list(type = "locator", n = n, ltype = type, dots = list(...), px = numeric(), py = numeric()))
-  }, envir = tools_env)
+    pick_start(list(type = "locator", nested = sys.nframe() > 1L, n = n, ltype = type, dots = list(...),
+                    px = numeric(), py = numeric()))
+  }
+  # put a function in the graphics package, and in the copies other loaded packages took of it
+  replace_in_graphics <- function(name, f) {
+    put <- function(env) if (exists(name, envir = env, inherits = FALSE)) {
+      unlockBinding(name, env); assign(name, f, envir = env); lockBinding(name, env)
+    }
+    put(asNamespace("graphics")); put(as.environment("package:graphics"))
+    for (ns in setdiff(loadedNamespaces(), c("base", "graphics"))) put(parent.env(asNamespace(ns)))
+  }
+  replace_in_graphics("locator", locator)
+  replace_in_graphics("identify.default", identify_default)
+  registerS3method("identify", "default", identify_default, envir = asNamespace("graphics"))
   # a click at (fx, fy), as fractions of the plot image from its top left corner
   assign(".pick_click", function(fx, fy) {
     j <- pick$job
@@ -484,6 +508,7 @@ local({
       do.call(f, args)
       j$draws[[length(j$draws) + 1L]] <<- c(list(f), args)
     }
+    grconvertX <- graphics::grconvertX; grconvertY <- graphics::grconvertY
     ux <- grconvertX(fx, "ndc", "user"); uy <- grconvertY(1 - fy, "ndc", "user")
     if (j$type == "locator") {
       if (j$ltype %in% c("l", "o") && length(j$px)) add(graphics::lines, c(j$px[length(j$px)], ux), c(j$py[length(j$py)], uy))
@@ -527,9 +552,20 @@ local({
     pick$job <- NULL
     invisible()
   }, envir = tools_env)
-  # before running the command again: its identify() and locator() calls return these, in order
-  assign(".pick_arm", function() { pick$answers <- pick$done; invisible() }, envir = tools_env)
-  assign(".pick_reset", function() { pick$job <- NULL; pick$done <- list(); pick$answers <- list(); invisible() }, envir = tools_env)
+  # before the command runs again: its identify() and locator() calls return the answers, in order,
+  # and the random numbers start where they started the first time
+  assign(".pick_arm", function() {
+    pick$answers <- pick$done
+    seed <- pick$seed[[1L]]
+    if (is.null(seed)) suppressWarnings(rm(".Random.seed", envir = globalenv()))
+    else assign(".Random.seed", seed, envir = globalenv())
+    invisible()
+  }, envir = tools_env)
+  # the command is over (or was stopped)
+  assign(".pick_reset", function() {
+    pick$job <- NULL; pick$done <- list(); pick$answers <- list(); pick_mark()
+    invisible()
+  }, envir = tools_env)
 
   # q() would end R for good in this page: point to Restart R instead
   quit_here <- function(...) cat("To start a new, empty session use the Restart R button; q() isn't available here.\n")
@@ -552,44 +588,65 @@ invisible(NULL)
       try { m = await w.read(); } catch (e){ break; }
       if (w !== webR) break;                                  // restarted: this loop belongs to the old session
       switch (m.type){
-        case "stdout": {
-          const text = String(m.data), mark = text.match(/^%%probest:(pick|resume)%%(\w*)\s*$/);
-          if (mark && mark[1] === "resume"){ S.mute = false; break; }
-          if (!mark){ if (!S.mute) out("stdout", text); break; }
-          // identify() or locator() ended the command to wait for clicks: hold the lines after it
-          S.pick = { type: mark[2], lines: S.current.slice(), on: false, count: 0 };
-          S.queue = S.queue.filter(q => !q.reset);
-          break;
-        }
-        case "stderr": out("stderr", String(m.data)); break;
+        case "stdout": show("stdout", String(m.data)); break;
+        case "stderr": show("stderr", String(m.data)); break;
         case "prompt":
           S.prompt = String(m.data); S.waiting = true;
           if (S.pick){
+            // identify() or locator() ended the command to wait for clicks: the code after it waits too
             if (!S.pick.on){ S.pick.on = true; emit("pick", S.pick); }
             emit("prompt");
             break;
           }
+          if (S.again && S.prompt === "> "){
+            // the command that was run again is over
+            S.again = null;
+            await tool("pick_reset");
+            if (w !== webR) break;
+          }
           emit("prompt");
-          if (S.queue.length) pump(); else if (S.prompt === "> ") afterRun();
+          if (S.queue.length || (S.again && S.again.lines.length)) pump(); else if (S.prompt === "> ") afterRun();
           break;
         case "canvas": canvasMessage(m.data); break;
-        case "pager": pagerMessage(m.data); break;
+        case "pager": {
+          const mark = String(m.data.title || "").match(/^probest:pick:(identify|locator)(:nested)?$/);
+          if (!mark){ pagerMessage(m.data); break; }
+          S.pick = { type: mark[1], nested: !!mark[2], on: false, count: 0 };
+          if (m.data.deleteFile) webR.FS.unlink(m.data.path).catch(() => {});
+          break;
+        }
         case "closed":
-          webR = null; S.waiting = false; S.queue.length = 0; endPick();
+          webR = null; S.waiting = false; S.queue.length = 0; S.again = null; endPick();
           out("info", "R session ended.");
           setState("closed");
           return;
       }
     }
   }
+  /* What R prints. While a command runs again (after clicks on a plot), the lines it already printed
+     the first time are not shown twice: a line is left out only if it is the same as the one printed
+     at that point the first time, so nothing new is ever hidden. */
+  function show(kind, text){
+    const cmd = S.cmd, again = S.again;
+    if (again && again.seen < cmd.out.length){
+      const o = cmd.out[again.seen];
+      if (o.kind === kind && o.text === text){ again.seen++; return; }
+      again.seen = Infinity;                                   // it went another way: show everything from here
+    }
+    if (cmd.out.length < 5000) cmd.out.push({ kind, text }); else if (again) again.seen = Infinity;
+    out(kind, text);
+  }
   function pump(){
-    if (!S.waiting || !S.queue.length || !webR || S.pick) return;
-    const item = S.queue.shift(), line = typeof item === "string" ? item : item.line;
-    if (typeof item === "string" || item.reset) S.mute = false;
-    if (S.prompt === "> ") S.current = [];
-    if (typeof item === "string") S.current.push(item); else if (item.orig != null) S.current.push(item.orig);
+    if (!S.waiting || !webR || S.pick || S.held) return;
+    let line;
+    if (S.again && S.again.lines.length) line = S.again.lines.shift();        // sent again, not typed again: no echo
+    else if (S.queue.length){
+      line = S.queue.shift();
+      if (S.prompt === "> ") S.cmd = { lines: [], out: [] };
+      S.cmd.lines.push(line);
+      out("echo", line, S.prompt);
+    } else return;
     S.waiting = false;
-    if (typeof item === "string") out("echo", line, S.prompt);
     emit("prompt");
     webR.writeConsole(line);
   }
@@ -608,40 +665,47 @@ invisible(NULL)
   }
   const busy = () => S.state === "starting" || (S.state === "ready" && (!S.waiting || S.queue.length > 0 || !!S.pick));
 
-  /* ---------- identify() and locator(): clicks on the plot ---------- */
-  const TOOL = name => `get(".${name}", envir = as.environment("probest:tools"))`;
+  /* ---------- identify() and locator(): clicks on the plot ----------
+     See the R side (SETUP_R) for how the rounds work. Here:
+       S.pick   — a call is waiting for clicks; nothing is sent to R's console meanwhile
+       S.again  — the command is being run again: { lines: still to send, seen: printed lines matched so far }
+       S.held   — a helper is running in R between two console lines; pump() waits for it */
   const NO_PLOT_CAPTURE = { captureGraphics: false };       // draw on R's own device, the plot on screen
+  async function tool(name, args = ""){
+    if (!webR) return "";
+    const w = webR;
+    S.held++;
+    try { return await w.evalRString(`paste(get(".${name}", envir = as.environment("probest:tools"))(${args}), collapse = "")`, NO_PLOT_CAPTURE); }
+    catch (e){ console.warn(e); return ""; }
+    finally { S.held--; }
+  }
   let clicks = Promise.resolve();
   /* A click at (fx, fy), as fractions of the plot image from its top left corner.
      Resolves to "ok", "far" (no point near), "again" (already labelled), "done" or "none". */
   function pickClick(fx, fy){
-    const run = async () => {
-      if (!S.pick || !S.pick.on || !webR) return "none";
-      let res = "none";
-      try { res = await webR.evalRString(`${TOOL("pick_click")}(${+fx}, ${+fy})`, NO_PLOT_CAPTURE); } catch (e){ console.warn(e); }
-      if (res === "ok" || res === "done"){ S.pick.count++; emit("pick", S.pick); }
+    const click = async () => {
+      const p = S.pick;
+      if (!p || !p.on) return "none";
+      const res = await tool("pick_click", `${+fx}, ${+fy}`) || "none";
+      if (S.pick !== p) return "none";
+      if (res === "ok" || res === "done"){ p.count++; emit("pick", p); }
       if (res === "done") await finishPick();
       return res;
     };
-    return (clicks = clicks.then(run, run));
+    return (clicks = clicks.then(click, click));
   }
   /* No more clicks (Finish, Esc, or the n points were chosen): run the command again with the answer. */
   async function finishPick(){
     const p = S.pick;
-    if (!p || !p.on || !webR) return;
+    if (!p || !p.on) return;
     p.on = false;
-    try { await webR.evalRVoid(`${TOOL("pick_finish")}()`, NO_PLOT_CAPTURE); } catch (e){ console.warn(e); }
+    await tool("pick_finish"); await tool("pick_arm");
+    if (S.pick !== p) return;                                // stopped or restarted meanwhile
+    S.again = { lines: S.cmd.lines.slice(), seen: 0 };
     endPick();
-    if (p.lines.length){
-      const again = p.lines.map((l, i) => ({ line: (i ? "" : `${TOOL("pick_arm")}(); `) + l, orig: l, silent: true }));
-      again.push({ line: `${TOOL("pick_reset")}()`, silent: true, reset: true });
-      S.queue.unshift(...again);
-      S.mute = true;
-    }
     pump(); emit("prompt");
   }
   function endPick(){
-    S.mute = false;
     if (!S.pick) return;
     S.pick = null; emit("pick", null);
   }
@@ -787,15 +851,16 @@ invisible(NULL)
     if (!webR || !busy() || S.state !== "ready") return;
     if (S.pick && S.pick.on){
       // R is only waiting for clicks: forget them and the rest of the code, R keeps running
-      endPick(); S.queue.length = 0;
-      webR.evalRVoid(`${TOOL("pick_reset")}()`).catch(() => {});
+      endPick(); S.again = null; S.queue.length = 0;
       out("info", "Stopped.");
-      emit("prompt"); afterRun();
+      emit("prompt");
+      await tool("pick_reset");
+      afterRun();
       return;
     }
     const old = webR; webR = null;
     try { old.close(); } catch (e){}
-    S.waiting = false; S.queue.length = 0; endPick();
+    S.waiting = false; S.queue.length = 0; S.again = null; endPick();
     out("info", "Stopped.");
     setState("off");
     if (!(await start())) return;
@@ -885,7 +950,7 @@ invisible(NULL)
     await Promise.race([sync(), new Promise(r => setTimeout(r, 1500))]);
     const old = webR; webR = null;
     if (old){ try { old.close(); } catch (e){} }
-    S.waiting = false; S.queue.length = 0; S.env = []; S.files = []; endPick();
+    S.waiting = false; S.queue.length = 0; S.env = []; S.files = []; S.again = null; endPick();
     clearPlots(); emit("env"); emit("files");
     out("info", "Restarting R…");
     setState("off");
